@@ -1,0 +1,603 @@
+// Play view: runs a setlist (or one song) as a practice ceremony:
+// tune-check → pause → count-in → synced playback, with loop, A/B loop, notes mode.
+import { API, store, toast, fmtTime, tuningName, sameTuning } from '../api.js';
+import { navigate } from '../app.js';
+import { AT } from '../tabs/alphatab.js';
+import { Metronome } from '../audio/metronome.js';
+import { Tuner } from '../audio/tuner.js';
+
+const S = {  // player state (module-level, survives re-navigation within a session)
+  setlistId: null,
+  mode: 'setlist',          // 'setlist' | 'single'
+  songIdx: 0,
+  phase: 'idle',            // idle | pause | tuning | countin | playing | done
+  atApi: null,
+  audio: null,              // HTMLAudioElement
+  offsetMs: 0,
+  loopSong: false,
+  loopA: null, loopB: null, // seconds
+  metronome: null,
+  metroGain: null,
+  notesOpen: true,
+  raf: 0,
+  curSong: null,
+};
+
+export function renderPlayer(host, setlistId) {
+  S.setlistId = setlistId || null;
+  if (setlistId) {
+    const sl = store.setlist(setlistId);
+    S.mode = sl ? 'setlist' : 'single';
+  }
+  host.innerHTML = `
+    <div id="player-grid">
+      <div id="player-main">
+        <div class="card" id="now-panel">
+          <div id="now-title">Nothing playing</div>
+          <div id="now-artist"></div>
+          <div id="now-meta"></div>
+          <div id="progress-wrap">
+            <div id="progress-bar"><div id="progress-fill"></div></div>
+            <div id="progress-times"><span id="t-cur">0:00</span><span id="t-total">--:--</span></div>
+          </div>
+          <div id="transport">
+            <button class="btn primary" id="tr-play">▶ Start</button>
+            <button class="btn" id="tr-pause">⏸ Pause</button>
+            <button class="btn" id="tr-next">⏭ Next song</button>
+            <button class="btn" id="tr-stop">⏹ Stop</button>
+            <span class="grow"></span>
+            <button class="btn toggle-btn" id="tr-loop" title="loop this song (L)">🔁 Loop song</button>
+            <button class="btn toggle-btn" id="tr-a" title="set loop start">A</button>
+            <button class="btn toggle-btn" id="tr-b" title="set loop end">B</button>
+            <button class="btn" id="tr-offset-title" title="tab/audio sync offset — adjusts when the tab cursor runs ahead or behind the audio">sync <span id="tr-offset">0ms</span></button>
+            <button class="btn small" id="tr-offset-minus" title="cursor later / audio earlier (←)">−</button>
+            <button class="btn small" id="tr-offset-plus" title="cursor earlier / audio later (→)">+</button>
+          </div>
+        </div>
+        <div id="tab-container"><div class="at-loading">Load a song to see its tab here.</div></div>
+      </div>
+      <div id="player-side">
+        <div class="card">
+          <div class="section-h">Setlist</div>
+          <div id="pl-list"></div>
+        </div>
+        <div class="card" id="notes-card">
+          <div class="section-h">Notes <span style="text-transform:none;letter-spacing:0">— press <kbd>N</kbd> during playback to note the moment</span></div>
+          <button class="btn small" id="note-add">＋ Note at current time</button>
+          <div class="notes-list" id="notes-list" style="margin-top:8px"></div>
+        </div>
+        <div class="card">
+          <div class="section-h">Shortcuts</div>
+          <div style="color:var(--dim);font-size:.85rem;line-height:1.9">
+            <kbd>space</kbd> play/pause · <kbd>L</kbd> loop song · <kbd>A</kbd>/<kbd>B</kbd> loop section<br>
+            <kbd>N</kbd> add note · <kbd>←</kbd>/<kbd>→</kbd> nudge sync · <kbd>S</kbd> next song
+          </div>
+        </div>
+      </div>
+    </div>
+    <div id="ceremony" class="hidden"></div>
+  `;
+
+  wireTransport();
+  drawSetlistSidebar();
+  drawNotes();
+  if (S.setlistId) {
+    const sl = store.setlist(S.setlistId);
+    if (sl?.songIds.length) { S.songIdx = Math.min(S.songIdx, sl.songIds.length - 1); showQueuedSong(); }
+  } else if (store.songs().length) {
+    S.mode = 'single'; S.curSong = null; // user picks from sidebar
+  }
+  updateNowPanel();
+  tickLoop();
+}
+
+// ---------------------------------------------------------------- sidebar
+function drawSetlistSidebar() {
+  const host = document.getElementById('pl-list');
+  const songs = queueSongs();
+  if (!songs.length) {
+    host.innerHTML = '<div style="color:var(--dim)">Your library is empty — add songs in the Library tab, or build a setlist first.</div>';
+    return;
+  }
+  host.innerHTML = '';
+  songs.forEach((s, i) => {
+    const row = document.createElement('div');
+    row.className = 'setlist-row';
+    row.style.cursor = 'pointer';
+    const active = S.mode === 'setlist' && i === S.songIdx;
+    row.innerHTML = `<span class="num">${i + 1}</span><span class="name">${esc(s.title)}</span>`;
+    if (active) row.style.borderColor = 'var(--amber-dim)';
+    row.addEventListener('click', () => jumpToSong(i));
+    host.appendChild(row);
+  });
+}
+
+function queueSongs() {
+  if (S.mode === 'setlist' && S.setlistId) {
+    const sl = store.setlist(S.setlistId);
+    return (sl?.songIds || []).map(id => store.song(id)).filter(Boolean);
+  }
+  return store.songs();
+}
+
+// ---------------------------------------------------------------- transport
+function wireTransport() {
+  document.getElementById('tr-play').addEventListener('click', () => startSong(S.songIdx));
+  document.getElementById('tr-pause').addEventListener('click', togglePause);
+  document.getElementById('tr-next').addEventListener('click', () => nextSong());
+  document.getElementById('tr-stop').addEventListener('click', stopAll);
+  document.getElementById('tr-loop').addEventListener('click', () => { S.loopSong = !S.loopSong; refreshToggles(); });
+  document.getElementById('tr-a').addEventListener('click', () => { S.loopA = curAudioTime(); toast('Loop start: ' + fmtTime(S.loopA)); refreshToggles(); });
+  document.getElementById('tr-b').addEventListener('click', () => {
+    if (S.loopA == null) return toast('Set A first', true);
+    S.loopB = curAudioTime();
+    if (S.loopB <= S.loopA) return toast('B must be after A', true);
+    toast(`Looping ${fmtTime(S.loopA)}–${fmtTime(S.loopB)}`);
+    refreshToggles();
+  });
+  document.getElementById('tr-offset-plus').addEventListener('click', () => nudgeOffset(50));
+  document.getElementById('tr-offset-minus').addEventListener('click', () => nudgeOffset(-50));
+  document.getElementById('progress-bar').addEventListener('click', e => {
+    const bar = document.getElementById('progress-bar');
+    const frac = (e.clientX - bar.getBoundingClientRect().left) / bar.clientWidth;
+    seekTo(frac * totalDuration());
+  });
+  document.getElementById('note-add').addEventListener('click', addNoteHere);
+
+  document.addEventListener('keydown', onKey);
+}
+
+function refreshToggles() {
+  document.getElementById('tr-loop').classList.toggle('active', S.loopSong);
+  document.getElementById('tr-a').classList.toggle('active', S.loopA != null);
+  document.getElementById('tr-b').classList.toggle('active', S.loopB != null);
+  document.getElementById('tr-offset').textContent = (S.offsetMs > 0 ? '+' : '') + S.offsetMs + 'ms';
+}
+
+function onKey(e) {
+  if (['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) return;
+  if (document.getElementById('view')?._playerActive === false) return;
+  const k = e.key.toLowerCase();
+  if (k === ' ') { e.preventDefault(); togglePause(); }
+  else if (k === 'l') { S.loopSong = !S.loopSong; refreshToggles(); }
+  else if (k === 'a') { S.loopA = curAudioTime(); toast('Loop start: ' + fmtTime(S.loopA)); refreshToggles(); }
+  else if (k === 'b') { document.getElementById('tr-b').click(); }
+  else if (k === 'n') { addNoteHere(); }
+  else if (k === 'arrowleft') { nudgeOffset(e.shiftKey ? -5 : -50); }
+  else if (k === 'arrowright') { nudgeOffset(e.shiftKey ? 5 : 50); }
+  else if (k === 's') { nextSong(); }
+}
+
+// ---------------------------------------------------------------- song flow
+function showQueuedSong() {
+  const songs = queueSongs();
+  S.curSong = songs[S.songIdx] || null;
+  S.offsetMs = S.curSong?.audioOffsetMs || 0;
+  S.loopA = S.loopB = null;
+  refreshToggles();
+  loadTabFor(S.curSong);
+  drawNotes();
+  updateNowPanel();
+  drawSetlistSidebar();
+}
+
+function jumpToSong(i) {
+  stopPlayback();
+  S.songIdx = i;
+  showQueuedSong();
+}
+
+function startSong(idx) {
+  const songs = queueSongs();
+  if (!songs.length) return toast('No songs to play — add some in the Library', true);
+  S.songIdx = idx;
+  S.curSong = songs[idx];
+  showQueuedSong();
+  const prev = idx > 0 ? songs[idx - 1] : null;
+  const needTuning = prev && !sameTuning(prev.tuning, S.curSong.tuning);
+  runCeremony(S.curSong, needTuning);
+}
+
+function runCeremony(song, needTuning) {
+  const c = document.getElementById('ceremony');
+  const sl = S.mode === 'setlist' ? store.setlist(S.setlistId) : null;
+  const settings = sl?.settings || { pauseSec: 8, countInBars: 1, metronome: true, metronomeDuringSong: false, autoStartAfterTuning: true };
+
+  const proceed = async () => {
+    if (settings.pauseSec > 0) await showPause(song, settings.pauseSec);
+    if (needTuning) await showTuner(song, settings);
+    await showCountIn(song, settings);
+    c.classList.add('hidden');
+    await beginPlayback(song, settings);
+  };
+
+  c.classList.remove('hidden');
+  c.innerHTML = '<div style="color:var(--dim)">Preparing…</div>';
+  proceed().catch(e => { c.classList.add('hidden'); toast(e.message, true); });
+}
+
+function showPause(song, sec) {
+  return new Promise(resolve => {
+    const c = document.getElementById('ceremony');
+    const sl = S.mode === 'setlist' ? store.setlist(S.setlistId) : null;
+    const next = nextSongInfo();
+    c.innerHTML = `
+      <div class="wait-title">Waiting for the next song…</div>
+      <div class="wait-next">Next up: <strong>${esc(song.title)}</strong>${song.artist ? ' — ' + esc(song.artist) : ''}
+        <br>tuning: <span class="tuning-badge">${tuningName(song.tuning)}</span>
+        ${next ? `<br><span style="font-size:.85rem">after that: ${esc(next.title)}</span>` : ''}</div>
+      <div id="pause-timer">${sec}</div>
+      <button class="btn primary" id="pause-skip">Start now →</button>
+    `;
+    document.getElementById('pause-skip').addEventListener('click', () => { clearInterval(t); resolve(); });
+    let left = sec;
+    const t = setInterval(() => {
+      left -= 1;
+      const el = document.getElementById('pause-timer');
+      if (el) el.textContent = Math.max(0, left);
+      if (left <= 0) { clearInterval(t); resolve(); }
+    }, 1000);
+  });
+}
+
+function nextSongInfo() {
+  const songs = queueSongs();
+  return songs[S.songIdx + 1] || null;
+}
+
+function showTuner(song, settings) {
+  return new Promise(resolve => {
+    const c = document.getElementById('ceremony');
+    const target = (song.tuning || []).slice(); // e.g. ["E2","A2","D3","G3","B3","E4"]
+    const display = [...target].reverse();       // low string on the left
+    const done = new Set();
+    c.innerHTML = `
+      <div class="wait-title">Tuning change</div>
+      <div class="wait-next">This song needs a different tuning than the one before.<br>
+        Plug in or unmute, pick each string, and Backline will tell you when it matches.</div>
+      <div id="tuner-panel">
+        <div id="tuner-strings" style="display:flex;gap:10px"></div>
+        <div id="tuner-readout">listening…</div>
+        <div style="display:flex;gap:8px">
+          <button class="btn small" id="tuner-mark">All tuned ✓</button>
+          <button class="btn small ghost" id="tuner-skip">Skip →</button>
+        </div>
+      </div>
+      ${settings.autoStartAfterTuning ? '<div style="color:var(--dim);font-size:.85rem">The song starts automatically once every string matches.</div>' : ''}
+    `;
+    const stringsEl = document.getElementById('tuner-strings');
+    for (const note of display) {
+      const cell = document.createElement('div');
+      cell.className = 'string-cell target';
+      cell.textContent = note;
+      cell.dataset.note = note;
+      stringsEl.appendChild(cell);
+    }
+    const finish = () => { tuner.stop(); resolve(); };
+    document.getElementById('tuner-skip').addEventListener('click', finish);
+    document.getElementById('tuner-mark').addEventListener('click', finish);
+
+    const tuner = new Tuner();
+    tuner.on('pitch', (freq, note, cents) => {
+      const cell = [...stringsEl.children].find(x => x.textContent === note);
+      document.getElementById('tuner-readout').innerHTML =
+        `<span>${freq.toFixed(1)} Hz · ${note} ${cents >= 0 ? '▲' : '▼'} ${Math.abs(cents).toFixed(0)}¢</span>`;
+      if (!cell) return;
+      if (Math.abs(cents) < 8) {
+        if (!done.has(note)) { done.add(note); cell.classList.add('done'); cell.classList.remove('heard'); }
+      } else {
+        cell.classList.add('heard');
+      }
+      if (done.size === display.length && settings.autoStartAfterTuning) finish();
+    });
+    tuner.on('level', rms => {
+      const r = document.getElementById('tuner-readout');
+      if (r) r.style.opacity = rms > 0.005 ? 1 : 0.45;
+    });
+    tuner.start().catch(() => {
+      document.getElementById('tuner-readout').textContent = '⚠ microphone unavailable — tune by ear, then press “All tuned”';
+    });
+  });
+}
+
+function showCountIn(song, settings) {
+  return new Promise(resolve => {
+    const bars = settings.countInBars ?? 1;
+    if (!bars) return resolve();
+    const bpm = song.tempoBpm || S.atApi?.tempoBpm?.() || 120;
+    const c = document.getElementById('ceremony');
+    c.innerHTML = `
+      <div class="wait-title">Getting ready…</div>
+      <div class="wait-next"><strong>${esc(song.title)}</strong> · ${bpm} BPM · ${bars} bar${bars === 1 ? '' : 's'} count-in</div>
+      <div id="countin-number"></div>
+      <button class="btn ghost" id="ci-skip">Skip count-in</button>
+    `;
+    let cancelled = false;
+    document.getElementById('ci-skip').addEventListener('click', () => { cancelled = true; try { m.stop(); } catch {} resolve(); });
+    const m = new Metronome(bpm);
+    const beats = bars * 4;
+    let heard = 0;
+    m.onTick((i, total) => {
+      const el = document.getElementById('countin-number');
+      if (el) el.textContent = String(beats - i);
+    });
+    m.start({ bars }).then(() => { if (!cancelled) resolve(); }).catch(() => resolve());
+  });
+}
+
+async function beginPlayback(song, settings) {
+  document.getElementById('now-title').textContent = song.title;
+  document.getElementById('now-artist').textContent = song.artist || '';
+  document.getElementById('tr-play').textContent = '▶ Playing';
+  if (song.audioFile) {
+    ensureAudio(song);
+    S.audio.src = API.mediaUrl(song.audioFile);
+    await new Promise(r => {
+      S.audio.addEventListener('loadedmetadata', r, { once: true });
+      S.audio.addEventListener('error', () => { toast('Audio failed to load — falling back to tab synth', true); r(); }, { once: true });
+      S.audio.load();
+    });
+    S.audio.currentTime = 0;
+  }
+  // metronome during song
+  stopSongMetronome();
+  if (settings.metronomeDuringSong) {
+    const bpm = song.tempoBpm || S.atApi?.tempoBpm?.() || 120;
+    S.songMetronome = new Metronome(bpm);
+    S.songMetronome.onTick(() => {});
+    S.songMetronome.start({ bars: 0, loop: true }).catch(() => {});
+  }
+  if (song.audioFile && S.audio.duration && isFinite(S.audio.duration)) {
+    S.audio.play().catch(e => toast('Playback blocked: ' + e.message, true));
+    S.phase = 'playing';
+  } else {
+    // synth fallback
+    try { S.atApi?.play(); } catch (e) { toast('Synth playback failed: ' + e.message, true); }
+    S.phase = 'playing';
+  }
+  updateNowPanel();
+}
+
+// ---------------------------------------------------------------- audio + sync
+function ensureAudio(song) {
+  if (!S.audio) {
+    S.audio = new Audio();
+    S.audio.addEventListener('ended', () => onSongEnded());
+    S.audio.addEventListener('timeupdate', () => drawProgress());
+  }
+  S.audio.playbackRate = 1;
+}
+
+function curAudioTime() {
+  if (S.audio && S.audio.duration) return S.audio.currentTime;
+  return S.atApi?.positionSeconds?.() ?? 0;
+}
+function totalDuration() {
+  if (S.audio && S.audio.duration) return S.audio.duration;
+  return S.atApi?.durationMs?.() / 1000 ?? 0;
+}
+
+function tickLoop() {
+  const step = () => {
+    if (document.getElementById('tab-container')) {
+      drawProgress();
+      syncCursor();
+      checkAbLoop();
+    }
+    S.raf = requestAnimationFrame(step);
+  };
+  cancelAnimationFrame(S.raf);
+  S.raf = requestAnimationFrame(step);
+}
+
+function syncCursor() {
+  if (!S.atApi || S.phase !== 'playing') return;
+  if (S.audio && S.audio.duration && !S.audio.paused) {
+    const tabMs = S.audio.currentTime * 1000 + S.offsetMs;
+    try { S.atApi.seekMs?.(tabMs); } catch {}
+  }
+}
+
+function drawProgress() {
+  const cur = curAudioTime(), tot = totalDuration();
+  document.getElementById('t-cur').textContent = fmtTime(cur);
+  document.getElementById('t-total').textContent = fmtTime(tot);
+  const pct = tot ? Math.min(100, (cur / tot) * 100) : 0;
+  document.getElementById('progress-fill').style.width = pct + '%';
+  // A/B markers
+  const bar = document.getElementById('progress-bar');
+  for (const [v, cls] of [[S.loopA, 'ab-a'], [S.loopB, 'ab-b']]) {
+    let m = bar.querySelector('.' + cls);
+    if (v != null && tot) {
+      if (!m) { m = document.createElement('div'); m.className = 'ab-marker ' + cls; bar.appendChild(m); }
+      m.style.left = (v / tot * 100) + '%';
+    } else if (m) m.remove();
+  }
+}
+
+function checkAbLoop() {
+  if (S.loopA == null || S.loopB == null) return;
+  const t = curAudioTime();
+  if (t >= S.loopB) seekTo(S.loopA);
+}
+
+function seekTo(sec) {
+  if (S.audio && S.audio.duration) S.audio.currentTime = Math.max(0, Math.min(S.audio.duration, sec));
+  else S.atApi?.seekMs?.(sec * 1000);
+  drawProgress();
+}
+
+function togglePause() {
+  if (S.phase === 'playing') {
+    if (S.audio && S.audio.duration && !S.audio.paused) S.audio.pause();
+    else S.atApi?.pause();
+    S.phase = 'paused';
+  } else if (S.phase === 'paused') {
+    if (S.audio && S.audio.duration) S.audio.play();
+    else S.atApi?.play();
+    S.phase = 'playing';
+  } else if (S.curSong) {
+    startSong(S.songIdx);
+  }
+}
+
+function nudgeOffset(d) {
+  S.offsetMs += d;
+  refreshToggles();
+  if (S.curSong && S.offsetMs !== S.curSong.audioOffsetMs) {
+    S.curSong.audioOffsetMs = S.offsetMs;
+    store.save(); // persist calibration
+  }
+}
+
+// ---------------------------------------------------------------- end of song
+function onSongEnded() {
+  if (S.loopSong) { seekTo(S.loopA ?? 0); if (S.audio) S.audio.play(); return; }
+  nextSong(true);
+}
+
+function nextSong(fromEnded = false) {
+  const songs = queueSongs();
+  if (S.mode !== 'setlist') { stopPlayback(); S.phase = 'idle'; return; }
+  if (S.songIdx >= songs.length - 1) {
+    toast('Setlist finished 🎸');
+    stopAll();
+    return;
+  }
+  S.songIdx += 1;
+  startSong(S.songIdx);
+}
+
+function stopPlayback() {
+  if (S.audio) { S.audio.pause(); S.audio.currentTime = 0; }
+  try { S.atApi?.stop?.(); } catch {}
+  try { S.atApi?.pause?.(); } catch {}
+  stopSongMetronome();
+  S.phase = 'idle';
+  document.getElementById('tr-play').textContent = '▶ Start';
+}
+
+function stopAll() {
+  stopPlayback();
+  S.loopA = S.loopB = null;
+  refreshToggles();
+  updateNowPanel();
+  document.getElementById('ceremony').classList.add('hidden');
+}
+
+function stopSongMetronome() {
+  try { S.songMetronome?.stop(); } catch {}
+  S.songMetronome = null;
+}
+
+// ---------------------------------------------------------------- now panel
+function updateNowPanel() {
+  const s = S.curSong;
+  const t = document.getElementById('now-title');
+  const a = document.getElementById('now-artist');
+  const m = document.getElementById('now-meta');
+  const n = document.getElementById('next-line') || (() => { const d = document.createElement('div'); d.id = 'next-line'; document.getElementById('now-panel').appendChild(d); return d; })();
+  if (!s) {
+    t.textContent = 'Ready to practice';
+    a.textContent = 'Pick a song from the list on the right, or load a setlist.';
+    m.innerHTML = ''; n.innerHTML = '';
+    document.getElementById('t-total').textContent = '--:--';
+    return;
+  }
+  t.textContent = s.title;
+  a.textContent = s.artist || '';
+  m.innerHTML = `
+    <span>⏱ ${fmtTime(s.duration || totalDuration())}</span>
+    <span class="tuning-badge">🎯 ${tuningName(s.tuning)}</span>
+    ${s.audioFile ? '<span>audio ✓</span>' : '<span style="color:var(--amber)">tab synth only</span>'}
+    ${s.notes?.length ? `<span>${s.notes.length} notes</span>` : ''}
+  `;
+  const next = nextSongInfo();
+  n.innerHTML = S.mode === 'setlist' && next
+    ? `Up next: <strong>${esc(next.title)}</strong> ${next.tuning && !sameTuning(s.tuning, next.tuning) ? `<span class="badge warn">tuning change → ${tuningName(next.tuning)}</span>` : ''}`
+    : (S.mode === 'setlist' ? '<em>last song of the setlist</em>' : '');
+}
+
+// ---------------------------------------------------------------- notes
+function addNoteHere() {
+  if (!S.curSong) return toast('Load a song first', true);
+  const t = curAudioTime();
+  const note = { id: store.newId(), t: Math.round(t * 10) / 10, text: '' };
+  S.curSong.notes.push(note);
+  store.save();
+  drawNotes(note.id);
+}
+
+function drawNotes(editId = null) {
+  const s = S.curSong;
+  const host = document.getElementById('notes-list');
+  if (!host) return;
+  host.innerHTML = '';
+  if (!s || !s.notes?.length) {
+    host.innerHTML = '<div style="color:var(--dim)">No notes yet. Add them while the song plays — they jump back to the moment when clicked.</div>';
+    return;
+  }
+  for (const n of [...s.notes].sort((a, b) => a.t - b.t)) {
+    const row = document.createElement('div');
+    row.className = 'note-row';
+    if (n.id === editId) {
+      row.innerHTML = `<span class="note-time">${fmtTime(n.t)}</span><input type="text" value="${esc(n.text)}" placeholder="what happens here?">
+        <span class="note-actions"><button class="btn small primary save-n">save</button></span>`;
+      const inp = row.querySelector('input');
+      inp.focus();
+      inp.addEventListener('keydown', e => { if (e.key === 'Enter') { n.text = inp.value; store.save().then(() => drawNotes()); } });
+      row.querySelector('.save-n').addEventListener('click', () => { n.text = inp.value; store.save().then(() => drawNotes()); });
+    } else {
+      row.innerHTML = `<span class="note-time" title="click to jump here">${fmtTime(n.t)}</span><span class="note-text">${esc(n.text) || '<em style="color:var(--dim)">empty</em>'}</span>
+        <span class="note-actions">
+          <button class="btn small ghost edit-n">✎</button>
+          <button class="btn small ghost danger del-n">✕</button>
+        </span>`;
+      row.querySelector('.note-time').addEventListener('click', () => seekTo(n.t));
+      row.querySelector('.note-text').addEventListener('click', () => seekTo(n.t));
+      row.querySelector('.edit-n').addEventListener('click', () => drawNotes(n.id));
+      row.querySelector('.del-n').addEventListener('click', async () => {
+        s.notes = s.notes.filter(x => x !== n);
+        await store.save(); drawNotes();
+      });
+    }
+    host.appendChild(row);
+  }
+}
+
+// ---------------------------------------------------------------- tab loading
+async function loadTabFor(song) {
+  const box = document.getElementById('tab-container');
+  if (!song || (!song.tabFile && !song.tabOverrideTex)) {
+    box.innerHTML = '<div class="at-loading">No tab for this song.</div>';
+    S.atApi = null;
+    return;
+  }
+  box.innerHTML = '<div class="at-loading">Loading tab…</div>';
+  try {
+    // fresh container so alphaTab re-inits cleanly
+    box.innerHTML = '';
+    const holder = document.createElement('div');
+    box.appendChild(holder);
+    if (S.atApi) { try { S.atApi.destroy?.(); } catch {} S.atApi = null; }
+    if (song.tabOverrideTex) {
+      S.atApi = await AT.loadTex(song.tabOverrideTex, holder, { minimal: true });
+    } else {
+      S.atApi = await AT.load(API.mediaUrl(song.tabFile), holder, { minimal: true });
+    }
+    await new Promise((res, rej) => {
+      const t = setTimeout(() => rej(new Error('tab render timed out')), 30000);
+      S.atApi.on('loaded', () => { clearTimeout(t); res(); });
+      S.atApi.on('error', e => { clearTimeout(t); rej(new Error(e?.message || 'tab render error')); });
+    });
+    // show only the picked track
+    const trackId = song.tabSource?.trackId;
+    if (trackId != null) { try { S.atApi.showOnlyTrack(trackId); } catch {} }
+    updateNowPanel();
+  } catch (e) {
+    box.innerHTML = `<div class="at-loading" style="color:var(--red)">Tab failed to load: ${esc(e.message)}</div>`;
+    S.atApi = null;
+  }
+}
+
+function esc(s) { return (s || '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
