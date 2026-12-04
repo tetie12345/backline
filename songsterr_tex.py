@@ -21,7 +21,7 @@ Grammar notes verified against alphaTab's own alphaTex parser
 - A beat is a rest `r`, a single note `fret.string`, or a chord `(n.s n.s ...)`.
   A tied note is written with the literal fret `-` (`-.3` ties to the previous
   note on string 3).
-- Note effects are inline braces (`{h}`, `{sl}`, `{lr}`, `{pm}`, `{x}`, `{g}`,
+- Note effects are inline braces (`{h}`, `{sl}`, `{lr}`, `{pm}`, `{g}`,
   `{b (v1 v2)}`, `{be (off val off val)}` for exact bend points, ...). A brace
   block after a note first tries note effects, then falls back to beat effects.
 - Beats carry grace (`{gr onbeat}`), dynamics (`{dy f}`), dots, tuplets and
@@ -231,8 +231,8 @@ def _note_effects(beat: dict, note: dict, hammer_destination_exists: bool) -> st
         effects.append("v")
     if note.get("ghost"):
         effects.append("g")
-    if note.get("dead"):
-        effects.append("x")
+    # note: "dead" is handled in _note_token as the `x.<string>` fret syntax —
+    # there is no {x} property in alphaTab 1.9.
     if note.get("staccato"):
         effects.append("st")
     acc = note.get("accentuated")
@@ -270,6 +270,12 @@ def _note_token(note: dict, beat: dict, percussion: bool,
         # Tied note: literal `-` fret ties to the previous note on this string;
         # other note effects may still apply on top of the tie.
         token = f"-.{string}"
+    elif note.get("dead"):
+        # Dead/muted note: alphaTex dead-note syntax is `x` in the fret slot
+        # ("x.3"). Dead notes carry NO note effects in alphaTab 1.9 — any
+        # property block after an `x` note is "Unrecognized property" and
+        # kills the whole parse (verified against the vendored parser).
+        return f"x.{string}"
     else:
         fret = note.get("fret")
         fret = int(fret) if fret is not None else 0
@@ -287,7 +293,10 @@ def _beat_props(beat: dict) -> str:
         n = int(tuplet)
         d = _TUPLET_TIMES.get(n)
         if d:
-            props.append(f"tu {n} {d}")
+            # alphaTab 1.9 requires multi-arg property values in parens:
+            # `{tu (3 2)}` — bare `{tu 3 2}` raises severity-1
+            # "Property args should be wrapped into parenthesis." per beat.
+            props.append(f"tu ({n} {d})")
     dots = beat.get("dots")
     if dots == 1 or beat.get("dotted"):
         props.append("d")
@@ -446,7 +455,10 @@ def track_jsons_to_alphatex(meta: Optional[dict], track_jsons: Iterable[Any]) ->
                     ok = False
                     break
             if ok and names:
-                lines.append("\\tuning " + " ".join(names))
+                # alphaTab 1.9: multi-arg metadata must be parenthesized —
+                # bare `\tuning E4 B3 ...` raises severity-1
+                # "Metadata arguments should be wrapped into parenthesis."
+                lines.append("\\tuning (" + " ".join(names) + ")")
 
         tempo_by_measure = _tempo_by_measure(track)
         if first_track:

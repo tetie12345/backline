@@ -35,9 +35,12 @@ All JSON unless noted. Errors: `{"error": "..."}` with 4xx/5xx.
   Primary path: original Guitar Pro source via Songsterr `/api/revision/{revId}` (`source`
   field) → `tabs/s{songId}.gp5`. Fallback (many revisions have no GP source): fetch
   Songsterr's per-track notation JSON from CDN `dqsljvtekg760.cloudfront.net/{songId}/
-  {revisionId}/{image}/{trackId}.json` and convert to alphaTex → `tabs/s{songId}.tex`,
-  response carries `kind:"alphaTex"`. `trackId` = track list index (Songsterr tracks
-  carry no id field; the index is the identifier).
+  {revisionId}/{image}/{trackId}.json` and convert to alphaTex → `tabs/s{songId}.atx`,
+  response carries `kind:"alphaTex"` (`tabType`), plus `trackId`. The fallback converts
+  EXACTLY the requested track (single-track; alphaTab 1.9 rejects Songsterr's
+  percussion articulation names, and the app shows one picked part anyway). Grammar
+  rules for the converter are documented in the backline-backend skill
+  (references/alphatex-grammar.md). `trackId` = track list index.
 - `POST /api/songsterr/video-points/{songId}/{revId}` → passthrough of Songsterr timing list
 - `POST /api/media/songsterr-tab/{songId}` → downloads tab file if not present, returns same
   shape as tab/fetch (idempotent cache)

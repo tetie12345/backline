@@ -331,16 +331,23 @@ def _cached_tab(song_id: int) -> Optional[dict]:
         tab = TABS_DIR / f"s{song_id}.{ext}"
         if tab.is_file():
             rev: Optional[int] = None
-            sidecar = TABS_DIR / f"s{song_id}.rev.json"
-            if sidecar.is_file():
+            sidecar: Any = None
+            sidecar_path = TABS_DIR / f"s{song_id}.rev.json"
+            if sidecar_path.is_file():
                 try:
-                    rev = int(json.loads(sidecar.read_text()).get("revisionId"))
+                    sidecar = json.loads(sidecar_path.read_text())
+                    rev = int(sidecar.get("revisionId"))
                 except (ValueError, TypeError, json.JSONDecodeError):
                     rev = None
             out = {"tabFile": f"tabs/{tab.name}", "revisionId": rev}
             if ext == "atx":
                 # Additive hint: the cache is Songsterr-notation alphaTex, not GP.
                 out["tabType"] = "alphatex"
+                if isinstance(sidecar, dict) and sidecar.get("trackId") is not None:
+                    try:
+                        out["trackId"] = int(sidecar["trackId"])
+                    except (TypeError, ValueError):
+                        pass
             return out
     return None
 
@@ -366,13 +373,16 @@ def _fetch_track_json(song_id: int, rev_id: int, image: str, index: int) -> dict
     return data
 
 
-def _ensure_songsterr_tab(song_id: int) -> dict:
+def _ensure_songsterr_tab(song_id: int, track_id: Optional[int] = None) -> dict:
     """Cache the song's tab into data/tabs/ if not already present.
 
     Preferred: the original Guitar Pro source (Songsterr `/api/revision/{id}`
     -> `source`). When the revision has no GP source, fall back to Songsterr's
     own per-track notation JSON from its CDN and convert it to alphaTex
     (`.atx`), which the frontend's alphaTab renderer reads natively.
+    `track_id` selects the single track to convert in the fallback path — the
+    app shows exactly one picked part, and converting everything (incl. drums,
+    whose articulation names alphaTab 1.9 rejects) breaks the whole parse.
     """
     cached = _cached_tab(song_id)
     if cached:
@@ -396,23 +406,28 @@ def _ensure_songsterr_tab(song_id: int) -> dict:
             detail=f"Songsterr revision {rev_id} has no Guitar Pro source URL"
             " and no notation data on its CDN",
         )
-    track_jsons = [
-        _fetch_track_json(song_id, rev_id, str(image), i)
-        for i in range(len(tracks_meta))
-    ]
-    tex = songsterr_tex.track_jsons_to_alphatex(meta, track_jsons)
+    if track_id is None or track_id < 0 or track_id >= len(tracks_meta):
+        track_id = 0
+    try:
+        track_json = _fetch_track_json(song_id, rev_id, str(image), int(track_id))
+    except HTTPException:
+        raise
+    except Exception as e:  # noqa: BLE001 — surfaced as a contract 502
+        raise HTTPException(status_code=502, detail=f"Songsterr CDN fetch failed: {e}")
+    tex = songsterr_tex.track_jsons_to_alphatex(meta, [track_json])
     dest = TABS_DIR / f"s{song_id}.atx"
     with _download_lock:
         tmp = dest.with_suffix(dest.suffix + ".part")
         tmp.write_text(tex)
         os.replace(tmp, dest)
     (TABS_DIR / f"s{song_id}.rev.json").write_text(
-        json.dumps({"revisionId": rev_id, "type": "alphatex"})
+        json.dumps({"revisionId": rev_id, "type": "alphatex", "trackId": track_id})
     )
     return {
         "tabFile": f"tabs/{dest.name}",
         "revisionId": rev_id,
         "tabType": "alphatex",
+        "trackId": track_id,
     }
 
 
@@ -578,8 +593,14 @@ def tab_fetch(body: dict = Body(...)):
         song_id = int(song_id)
     except (TypeError, ValueError):
         raise HTTPException(status_code=400, detail="body must include integer songId")
-    # trackId selects the track client-side; the downloaded .gp source holds all tracks.
-    return _ensure_songsterr_tab(song_id)
+    track_id = body.get("trackId")
+    try:
+        track_id = int(track_id) if track_id is not None else None
+    except (TypeError, ValueError):
+        track_id = None
+    # .gp source keeps all tracks (the client hides all but the picked one);
+    # the alphaTex fallback converts exactly the picked track.
+    return _ensure_songsterr_tab(song_id, track_id)
 
 
 @app.post("/api/songsterr/video-points/{song_id}/{rev_id}")

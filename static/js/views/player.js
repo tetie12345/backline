@@ -580,7 +580,7 @@ async function loadTabFor(song) {
     const opts = hasAudio
       ? { externalMedia: S.audio, externalOffsetMs: S.offsetMs }  // native audio-driven cursor
       : {};                                                        // synth fallback drives itself
-    const isTexFile = song.tabFile && song.tabFile.endsWith('.tex');
+    const isTexFile = song.tabFile && /\.(tex|atx)$/i.test(song.tabFile);
     if (song.tabOverrideTex || isTexFile) {
       let tex = song.tabOverrideTex;
       if (!tex) tex = await (await fetch(API.mediaUrl(song.tabFile))).text();
