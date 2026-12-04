@@ -54,7 +54,7 @@ function esc(s) { return (s || '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<':
 // Add-song wizard: 1) search  2) pick guitar part (with previews)  3) audio
 // =====================================================================
 function openAddWizard() {
-  const wiz = { songId: null, tabFile: null, tracks: null, pickedTrack: null, atApi: null };
+  const wiz = { songId: null, tabFile: null, tracks: null, pickedTrack: null, revisionId: null };
   openModal(`
     <h3 class="modal-title">Add a song</h3>
     <div class="modal-steps">
@@ -64,12 +64,11 @@ function openAddWizard() {
     </div>
     <div id="wiz-body"></div>
   `);
-  wizardSearch();
 
+  const body = () => document.getElementById('wiz-body');
   function pill(n) {
     document.querySelectorAll('.step-pill').forEach(p => p.classList.toggle('active', +p.dataset.step === n));
   }
-  const body = () => document.getElementById('wiz-body');
 
   // ---- step 1: search ----
   function wizardSearch(prefill = '') {
@@ -136,9 +135,8 @@ function openAddWizard() {
       const meta = await API.songsterrMeta(hit.songId);
       wiz.songId = hit.songId;
       wiz.meta = meta;
-      const tabRes = await API.fetchTab(hit.songId);
-      wiz.tabFile = tabRes.tabFile;
-      wiz.revisionId = tabRes.revisionId;
+      wiz.tabFile = null;          // tab is fetched when a part is picked (step 3)
+      wiz.revisionId = null;
       trackListUI(meta.tracks, meta.title);
     } catch (e) {
       body().innerHTML = `<div style="color:var(--red);padding:10px">Could not load tab: ${esc(e.message)}</div>
@@ -180,7 +178,25 @@ function openAddWizard() {
       document.getElementById('wiz-next').disabled = false;
     }));
     document.getElementById('wiz-back').addEventListener('click', () => wizardSearch());
-    document.getElementById('wiz-next').addEventListener('click', wizardAudio);
+    document.getElementById('wiz-next').addEventListener('click', async () => {
+      const nextBtn = document.getElementById('wiz-next');
+      if (!wiz.pickedTrack) return;
+      nextBtn.disabled = true;
+      nextBtn.textContent = 'Fetching tab…';
+      try {
+        if (!wiz.tabFile && wiz.songId != null) {
+          // fetch AFTER the pick so the alphaTex fallback converts exactly this part
+          const res = await API.fetchTab(wiz.songId, wiz.pickedTrack.trackId);
+          wiz.tabFile = res.tabFile;
+          wiz.revisionId = res.revisionId;
+        }
+        wizardAudio();
+      } catch (e) {
+        toast('Could not fetch tab: ' + e.message, true);
+        nextBtn.disabled = false;
+        nextBtn.textContent = 'Next: audio →';
+      }
+    });
   }
 
   // ---- step 3: audio ----
@@ -255,6 +271,8 @@ function openAddWizard() {
     drawSongs();
     navigate('library');
   }
+
+  wizardSearch(); // render step 1 LAST: helpers above are initialized by now
 }
 
 // =====================================================================

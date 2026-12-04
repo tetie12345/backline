@@ -386,7 +386,12 @@ def _ensure_songsterr_tab(song_id: int, track_id: Optional[int] = None) -> dict:
     """
     cached = _cached_tab(song_id)
     if cached:
-        return cached
+        # The alphaTex cache is per (song, track): if the caller now wants a
+        # different track than the cached conversion, re-convert.
+        cached_track = cached.get("trackId")
+        if not (cached.get("tabType") == "alphatex" and track_id is not None
+                and cached_track is not None and cached_track != track_id):
+            return cached
     meta = _fetch_meta(song_id)
     rev_id = _resolve_revision_id(song_id, meta)
     rev = _fetch_revision(rev_id)
