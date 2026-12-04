@@ -1,0 +1,433 @@
+<!doctype html>
+<!-- Backline audio modules demo: metronome + tuner, standalone (no style.css/server needed).
+     Serve static/ over HTTP (ES modules) and open /js/audio/demo.html.
+     Add ?autotest=1 to run the self-test suite automatically and expose
+     window.__AUTOTEST (used by the headless verification pass).
+     Note on timing assertions: in a hidden page with a suspended AudioContext,
+     browsers throttle DOM timers to ~1s granularity — the suite detects that
+     (strict = context running) and only asserts strict beat timing when the
+     audio clock is actually live. -->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Backline audio demo — metronome + tuner</title>
+<style>
+  :root { --bg:#0d1117; --panel:#161b22; --line:#262d38; --fg:#e6edf3; --dim:#7d8896;
+          --accent:#6e7ff3; --accent2:#8ab4f8; --amber:#e0a94e; --green:#3fb96f; --red:#e05555; }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:20px; background:var(--bg); color:var(--fg);
+         font:14px/1.5 system-ui, sans-serif; }
+  h1 { font-size:1.25rem; margin:0 0 4px; }
+  .sub { color:var(--dim); margin-bottom:18px; }
+  main { display:grid; grid-template-columns:repeat(auto-fit,minmax(340px,1fr)); gap:16px; max-width:1100px; }
+  .card { background:var(--panel); border:1px solid var(--line); border-radius:10px; padding:14px 16px; }
+  .card h2 { font-size:1rem; margin:0 0 10px; color:var(--accent2); }
+  label { color:var(--dim); margin-right:4px; }
+  input[type=number] { width:70px; background:#0d1117; color:var(--fg); border:1px solid var(--line);
+                       border-radius:6px; padding:4px 6px; }
+  button { background:#1d2430; color:var(--fg); border:1px solid #333d4e; border-radius:8px;
+           padding:7px 14px; cursor:pointer; font-size:.9rem; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  .row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:8px 0; }
+  #mt-num { font-size:2.2rem; font-weight:700; min-width:44px; text-align:center;
+            font-variant-numeric:tabular-nums; color:var(--accent2); }
+  #mt-num.go { color:var(--green); }
+  .dots { display:flex; gap:10px; align-items:center; }
+  .dot { width:18px; height:18px; border-radius:50%; background:#262d38; transition:transform .05s; }
+  .dot.on { background:var(--accent2); transform:scale(1.25); }
+  .dot.down.on { background:var(--amber); }
+  #mt-last { color:var(--dim); font-size:.8rem; min-height:1.2em; }
+  #tn-note { font-size:2.6rem; font-weight:700; color:var(--accent2); min-width:110px; }
+  #tn-freq { color:var(--dim); font-variant-numeric:tabular-nums; }
+  .meter { position:relative; height:10px; border-radius:5px; background:#262d38; margin:10px 0; }
+  .meter .zone { position:absolute; top:0; bottom:0; width:16%; left:42%;
+                 background:rgba(63,185,111,.25); border-radius:5px; }
+  #tn-needle { position:absolute; top:-3px; width:3px; height:16px; background:var(--fg);
+               left:50%; transition:left .1s; }
+  .status { color:var(--amber); font-size:.85rem; min-height:1.3em; }
+  table { border-collapse:collapse; width:100%; font-size:.8rem; }
+  td, th { border-bottom:1px solid var(--line); padding:3px 6px; text-align:left; }
+  td:first-child { white-space:nowrap; }
+  .ok { color:var(--green); } .bad { color:var(--red); } .skip { color:var(--dim); }
+  #st-summary { font-weight:700; margin:8px 0; }
+</style>
+</head>
+<body>
+<h1>Backline audio demo</h1>
+<div class="sub">static/js/audio/metronome.js + tuner.js — standalone demo &amp; self-test.</div>
+<main>
+  <section class="card" id="metro-card">
+    <h2>Metronome</h2>
+    <div class="row">
+      <label>BPM</label><input type="number" id="mt-bpm" value="100" min="20" max="400">
+      <label>bars</label><input type="number" id="mt-bars" value="1" min="1" max="8">
+      <label><input type="checkbox" id="mt-loop"> loop (during-song)</label>
+      <label><input type="checkbox" id="mt-label"> go cue</label>
+    </div>
+    <div class="row">
+      <button class="primary" id="mt-start">▶ Start</button>
+      <button id="mt-stop">⏹ Stop</button>
+      <button id="mt-playbar">Play bar</button>
+    </div>
+    <div class="row">
+      <div class="dots" id="mt-dots"></div>
+      <div id="mt-num">–</div>
+    </div>
+    <div id="mt-last"></div>
+    <div class="status" id="mt-status"></div>
+  </section>
+
+  <section class="card" id="tuner-card">
+    <h2>Tuner</h2>
+    <div class="row">
+      <button class="primary" id="tn-start">🎤 Start mic</button>
+      <button id="tn-stop">⏹ Stop</button>
+    </div>
+    <div class="row">
+      <div id="tn-note">–</div>
+      <div><div id="tn-freq">0.0 Hz</div><div id="tn-conf" style="color:var(--dim)">conf –</div></div>
+    </div>
+    <div class="meter"><div class="zone"></div><div id="tn-needle"></div></div>
+    <div class="row"><span style="color:var(--dim)">level</span><div class="meter" style="flex:1"><div id="tn-level" style="position:absolute;left:0;top:0;bottom:0;border-radius:4px;background:var(--accent);width:0%;transition:width .08s"></div></div></div>
+    <div class="status" id="tn-status"></div>
+  </section>
+
+  <section class="card" id="test-card">
+    <h2>Self-test (headless-safe)</h2>
+    <div class="row"><button class="primary" id="st-run">Run self-test</button></div>
+    <div id="st-summary">idle</div>
+    <table id="st-table"></table>
+  </section>
+</main>
+
+<script type="module">
+import { Metronome } from './metronome.js';
+import { Tuner, nearestNote, noteToFreq, detectPitch, detectPitchInfo } from './tuner.js';
+
+// expose for external probing (browser_exec tests)
+window.__audio = { Metronome, Tuner, nearestNote, noteToFreq, detectPitch, detectPitchInfo };
+window.__tickLog = []; // [performance.now(), beatIndex, total, isDownbeat] for live verification
+
+// ---------------------------------------------------------------- metronome UI
+const mt = { bpm: document.getElementById('mt-bpm'), bars: document.getElementById('mt-bars'),
+             loop: document.getElementById('mt-loop'), label: document.getElementById('mt-label'),
+             dots: document.getElementById('mt-dots'), num: document.getElementById('mt-num'),
+             last: document.getElementById('mt-last'), status: document.getElementById('mt-status') };
+for (let i = 0; i < 4; i++) {
+  const d = document.createElement('span');
+  d.className = 'dot' + (i === 0 ? ' down' : '');
+  mt.dots.appendChild(d);
+}
+let metro = null;
+window.__demoMetro = () => metro;
+function drawTick(i, total, down) {
+  window.__tickLog.push([performance.now(), i, total, down]);
+  if (i >= total) { mt.num.textContent = 'GO'; mt.num.classList.add('go'); return; }
+  mt.num.classList.remove('go');
+  mt.num.textContent = String(i + 1);
+  [...mt.dots.children].forEach((d, k) => d.classList.toggle('on', k === i % 4));
+  mt.last.textContent = `tick(${i}, ${total}, ${down})`;
+}
+document.getElementById('mt-start').addEventListener('click', async () => {
+  if (metro) metro.stop();
+  metro = new Metronome(Number(mt.bpm.value) || 100);
+  const bars = Number(mt.bars.value) || 1;
+  const loop = mt.loop.checked;
+  metro.onTick(drawTick);
+  mt.status.textContent = 'running…';
+  try {
+    await metro.start({ bars, label: mt.label.checked, loop });
+    mt.status.textContent = loop ? 'loop ended' : `count-in done (${bars} bar${bars > 1 ? 's' : ''})`;
+  } catch (e) { mt.status.textContent = 'failed: ' + e.message; }
+});
+document.getElementById('mt-stop').addEventListener('click', () => { if (metro) { metro.stop(); mt.status.textContent = 'stopped'; } });
+document.getElementById('mt-playbar').addEventListener('click', () => {
+  if (!metro) { metro = new Metronome(Number(mt.bpm.value) || 100); metro.onTick(drawTick); }
+  const sec = metro.playBar(Number(mt.bpm.value) || 100, 1);
+  mt.status.textContent = 'played 1 bar (' + sec.toFixed(2) + 's)';
+});
+
+// ---------------------------------------------------------------- tuner UI
+const tn = { note: document.getElementById('tn-note'), freq: document.getElementById('tn-freq'),
+             conf: document.getElementById('tn-conf'), needle: document.getElementById('tn-needle'),
+             level: document.getElementById('tn-level'), status: document.getElementById('tn-status') };
+let tuner = null;
+window.__demoTuner = () => tuner;
+document.getElementById('tn-start').addEventListener('click', async () => {
+  if (tuner) tuner.stop();
+  tuner = new Tuner();
+  tuner.on('pitch', (f, note, cents, conf) => {
+    tn.note.textContent = note;
+    tn.freq.textContent = f.toFixed(1) + ' Hz';
+    tn.conf.textContent = 'conf ' + Math.round(conf * 100) + '%';
+    tn.needle.style.left = (50 + Math.max(-50, Math.min(50, cents)) / 50 * 42) + '%';
+  });
+  tuner.on('level', rms => { tn.level.style.width = Math.min(100, rms * 400) + '%'; });
+  tn.status.textContent = 'listening…';
+  try { await tuner.start(); tn.status.textContent = 'mic live'; }
+  catch (e) { tn.status.textContent = '⚠ ' + e.message + ' — mic may be unavailable headless; use the self-test instead.'; }
+});
+document.getElementById('tn-stop').addEventListener('click', () => { if (tuner) { tuner.stop(); tn.status.textContent = 'stopped'; } });
+
+// ---------------------------------------------------------------- self-test
+const R = { done: false, pass: 0, fail: 0, skip: 0, cases: [], consoleErrors: [] };
+window.__AUTOTEST = R;
+window.addEventListener('error', e => R.consoleErrors.push(String(e.message)));
+const origErr = console.error;
+console.error = (...a) => { R.consoleErrors.push(a.map(x => String(x?.message || x)).join(' ')); origErr(...a); };
+
+function report(name, ok, detail = '') {
+  R[ok ? 'pass' : 'fail']++;
+  R.cases.push({ name, ok, detail });
+  const tr = document.createElement('tr');
+  tr.innerHTML = `<td class="${ok ? 'ok' : 'bad'}">${ok ? '✓' : '✗'}</td><td>${name}</td><td style="color:var(--dim)">${detail}</td>`;
+  document.getElementById('st-table').appendChild(tr);
+}
+function reportSkip(name, detail) {
+  R.skip++;
+  R.cases.push({ name, ok: null, detail });
+  const tr = document.createElement('tr');
+  tr.innerHTML = `<td class="skip">–</td><td>${name}</td><td style="color:var(--dim)">${detail}</td>`;
+  document.getElementById('st-table').appendChild(tr);
+}
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const close = (a, b, tol) => Math.abs(a - b) <= tol * Math.abs(b);
+const watchdog = (p, ms) => Promise.race([p, sleep(ms).then(() => { throw new Error('promise did not settle within ' + ms + 'ms'); })]);
+
+function synth(f, { sr = 44100, n = 4096, amp = 0.4, harmonics = [[1, 1]] } = {}) {
+  const b = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    let s = 0;
+    for (const [h, a] of harmonics) s += a * Math.sin(2 * Math.PI * f * h * i / sr);
+    b[i] = amp * s;
+  }
+  return b;
+}
+
+let sharedCtx = null;
+let strict = false;      // true only when the audio clock actually runs
+function oscSpy(ctx) {
+  const real = ctx.createOscillator.bind(ctx);
+  let count = 0;
+  ctx.createOscillator = (...a) => { count++; return real(...a); };
+  return () => count;
+}
+let oscCount = () => 0;
+
+async function runSuite() {
+  // -- exports / contract surface
+  report('exports: Metronome class', typeof Metronome === 'function');
+  report('exports: Tuner class', typeof Tuner === 'function');
+  report('exports: detectPitch fn', typeof detectPitch === 'function');
+  report('exports: nearestNote fn', typeof nearestNote === 'function');
+  report('exports: noteToFreq fn', typeof noteToFreq === 'function');
+  report('exports: detectPitchInfo fn', typeof detectPitchInfo === 'function');
+
+  // -- nearestNote / noteToFreq
+  for (const [f, want] of [[440, 'A4'], [82.41, 'E2'], [329.63, 'E4'], [110, 'A2'],
+                           [146.83, 'D3'], [196, 'G3'], [246.94, 'B3'], [830.61, 'G#5'], [466.16, 'A#4']]) {
+    report(`nearestNote(${f})`, nearestNote(f) === want, `got ${nearestNote(f)} want ${want}`);
+  }
+  report('nearestNote(0/NaN) null', nearestNote(0) === null && nearestNote(NaN) === null);
+  for (const n of ['E2', 'A2', 'D3', 'G3', 'B3', 'E4', 'C#3', 'D#2']) {
+    const f = noteToFreq(n);
+    report(`noteToFreq("${n}") round-trip`, f > 0 && nearestNote(f) === n,
+      `${n} -> ${f && f.toFixed(2)}Hz -> ${nearestNote(f)}`);
+  }
+  { // enharmonic equivalence (flat spelling resolves to the same frequency)
+    const fe = noteToFreq('Eb2'), fs = noteToFreq('D#2');
+    report('noteToFreq("Eb2") ≡ "D#2"', fe > 0 && close(fe, fs, 1e-9), `${fe && fe.toFixed(2)} vs ${fs && fs.toFixed(2)}`);
+  }
+
+  // -- detectPitch: synthetic sines across the guitar range
+  for (const [f, name] of [[82.41, 'E2'], [110, 'A2'], [146.83, 'D3'], [196, 'G3'],
+                           [246.94, 'B3'], [329.63, 'E4'], [440, 'A4'], [659.26, 'E5']]) {
+    const r = detectPitchInfo(synth(f), 44100);
+    report(`detectPitch sine ${name} (${f}Hz)`,
+      r.freq > 0 && close(r.freq, f, 0.005) && r.conf > 0.7,
+      `got ${r.freq ? r.freq.toFixed(2) : 0} conf ${r.conf.toFixed(2)}`);
+  }
+  { // harmonic-rich tone (guitar-like): fundamental must win
+    const r = detectPitchInfo(synth(110, { harmonics: [[1, 1], [2, 0.5], [3, 0.25]] }), 44100);
+    report('detectPitch harmonics 110Hz -> 110', r.freq > 0 && close(r.freq, 110, 0.005),
+      `got ${r.freq.toFixed(2)} conf ${r.conf.toFixed(2)}`);
+  }
+  { // amplitude independence: very quiet but clean
+    const r = detectPitchInfo(synth(440, { amp: 0.003 }), 44100);
+    report('detectPitch quiet sine 440', r.freq > 0 && close(r.freq, 440, 0.005),
+      `got ${r.freq ? r.freq.toFixed(2) : 0}`);
+  }
+  { // noise & silence
+    const noise = new Float32Array(4096).map(() => (Math.random() * 2 - 1) * 0.3);
+    report('detectPitch noise -> 0', detectPitch(noise, 44100) === 0);
+    report('detectPitch silence -> 0', detectPitch(new Float32Array(4096), 44100) === 0);
+  }
+  { // 48 kHz sample rate
+    for (const f of [82.41, 329.63, 440]) {
+      const r = detectPitchInfo(synth(f, { sr: 48000 }), 48000);
+      report(`detectPitch ${f}Hz @48k`, r.freq > 0 && close(r.freq, f, 0.005), `got ${r.freq.toFixed(2)}`);
+    }
+  }
+  { // short buffer: E2 (82.4Hz needs lag ~535) must degrade to "no pitch" at N=1024
+    const r = detectPitchInfo(synth(82.41, { n: 1024 }), 44100);
+    report('detectPitch E2 @N=1024 -> 0 (graceful)', r.freq === 0, `got ${r.freq}`);
+    const r2 = detectPitchInfo(synth(82.41, { n: 2048 }), 44100);
+    report('detectPitch E2 @N=2048 -> ok', r2.freq > 0 && close(r2.freq, 82.41, 0.005), `got ${r2.freq.toFixed(2)}`);
+  }
+  { // full WebAudio pipeline: OfflineAudioContext render -> same detection fn
+    try {
+      const oac = new OfflineAudioContext(1, 11025, 44100);
+      const o = oac.createOscillator(); o.type = 'sine'; o.frequency.value = 440;
+      const g = oac.createGain();
+      g.gain.setValueAtTime(0, 0); g.gain.linearRampToValueAtTime(0.5, 0.005);
+      g.gain.setValueAtTime(0.5, 0.24); g.gain.linearRampToValueAtTime(0, 0.249);
+      o.connect(g).connect(oac.destination); o.start(0); o.stop(0.25);
+      const buf = await oac.startRendering();
+      const f = detectPitch(buf.getChannelData(0), 44100);
+      report('detectPitch on OfflineAudioContext render', f > 0 && close(f, 440, 0.01), `got ${f.toFixed(2)}Hz`);
+    } catch (e) { reportSkip('detectPitch on OfflineAudioContext render', e.message); }
+  }
+
+  // -- Tuner: mic degradation + API safety
+  {
+    const t = new Tuner();
+    let pitches = 0, levels = 0;
+    t.on('pitch', () => pitches++);
+    t.on('level', () => levels++);
+    let threwUnknown = false;
+    try { t.on('bogus', () => {}); } catch { threwUnknown = true; }
+    report('Tuner.on rejects unknown event', threwUnknown);
+    let outcome;
+    try { await watchdog(t.start(), 5000); outcome = 'granted'; t.stop(); t.stop(); }
+    catch (e) { outcome = /did not settle/.test(e.message) ? 'hung: ' + e.message : 'rejected: ' + e.message; }
+    report('Tuner.start degrades gracefully (no mic -> rejects; fake device -> granted)',
+      typeof outcome === 'string' && (outcome.startsWith('rejected') || outcome === 'granted'), outcome.slice(0, 90));
+    t.stop(); // idempotent
+    await sleep(150);
+    report('Tuner emits no pitch without a running mic', pitches === 0, `${pitches} pitch / ${levels} level`);
+  }
+
+  // -- Metronome behaviour (shared ctx; suspended headless is fine — callbacks still fire)
+  try {
+    sharedCtx = new (window.AudioContext || window.webkitAudioContext)({ latencyHint: 'interactive' });
+    oscCount = oscSpy(sharedCtx);
+    strict = sharedCtx.state === 'running';
+  } catch (e) {
+    reportSkip('metronome suite', 'AudioContext unavailable: ' + e.message);
+    sharedCtx = null;
+  }
+  if (sharedCtx) {
+    const o0 = oscCount();
+    const mode = strict ? 'strict' : 'throttled-timers (hidden page, suspended ctx)';
+    reportSkip('metronome timing mode', mode);
+    { // F1: plain count-in, exact tick sequence (player.js semantics)
+      const ticks = [];
+      const m = new Metronome(480, { audioContext: sharedCtx });
+      m.onTick((...a) => ticks.push(a));
+      const t0 = performance.now();
+      try {
+        await watchdog(m.start({ bars: 1 }), 15000);
+        const ms = performance.now() - t0;
+        report('count-in tick sequence (1 bar, 4/4)',
+          JSON.stringify(ticks) === JSON.stringify([[0, 4, true], [1, 4, false], [2, 4, false], [3, 4, false]]),
+          JSON.stringify(ticks));
+        report('count-in promise resolves at handover', strict
+          ? ms > 480 && ms < 1100
+          : ms > 480 && ms < 15000, `${ms.toFixed(0)}ms (${mode})`);
+      } catch (e) { report('count-in completes', false, e.message); }
+    }
+    { // F2: label=true adds the go cue tick (4,4,true)
+      const ticks = [];
+      const m = new Metronome(480, { audioContext: sharedCtx });
+      m.onTick((...a) => ticks.push(a));
+      try {
+        await watchdog(m.start({ bars: 1, label: true }), 15000);
+        report('label=true go cue tick', ticks.length === 5 &&
+          ticks[4][0] === 4 && ticks[4][1] === 4 && ticks[4][2] === true, JSON.stringify(ticks));
+      } catch (e) { report('label=true go cue tick', false, e.message); }
+    }
+    { // F3: default label=false — exactly bars*4 ticks (no extra)
+      const ticks = [];
+      const m = new Metronome(480, { audioContext: sharedCtx });
+      m.onTick((...a) => ticks.push(a));
+      try {
+        await watchdog(m.start({ bars: 1 }), 15000);
+        report('label=false: exactly 4 ticks', ticks.length === 4, `got ${ticks.length}`);
+      } catch (e) { report('label=false: exactly 4 ticks', false, e.message); }
+    }
+    { // F4: stop() mid count-in — promise resolves, ticks cease
+      const ticks = [];
+      const m = new Metronome(120, { audioContext: sharedCtx }); // 2 bars = 4s
+      m.onTick((...a) => ticks.push(a));
+      const p = m.start({ bars: 2 });
+      await sleep(300);
+      const t0 = performance.now();
+      m.stop();
+      await watchdog(p, 5000);
+      const ms = performance.now() - t0;
+      const after = ticks.length;
+      await sleep(700);
+      report('stop() mid count-in resolves promise fast', ms < 400, `${ms.toFixed(0)}ms after stop, ${after} ticks so far`);
+      report('stop() halts ticks', ticks.length === after, `${after} -> ${ticks.length}`);
+    }
+    { // F5: loop mode — endless beats, stop() ends it
+      const ticks = [];
+      const m = new Metronome(600, { audioContext: sharedCtx }); // 10 beats/s
+      m.onTick((...a) => ticks.push(a));
+      const p = m.start({ bars: 0, loop: true });
+      const windowMs = strict ? 900 : 3500; // throttled timers need a wider window
+      await sleep(windowMs);
+      m.stop();
+      await watchdog(p, 5000); // resolves on stop
+      const after = ticks.length;
+      await sleep(400);
+      const wantMin = strict ? 7 : 1;
+      const wantMax = strict ? 11 : 40;
+      report('loop mode: ticks flow', after >= wantMin && after <= wantMax, `${after} ticks in ${windowMs}ms (${mode})`);
+      const firstDown = ticks[0] && ticks[0][0] === 0 && ticks[0][1] === 4 && ticks[0][2] === true;
+      const patternOk = ticks.slice(0, 4).every((t, i) => t[0] === i % 4 && t[1] === 4 && t[2] === (i % 4 === 0));
+      report('loop mode: bar pattern + totalBeats=4', firstDown && patternOk, JSON.stringify(ticks.slice(0, 5)));
+      report('loop mode: stop() ends the loop', ticks.length === after, `${after} -> ${ticks.length}`);
+    }
+    { // F6: playBar — one-shot, accent on beat 1, returns duration
+      const ticks = [];
+      const m = new Metronome(240, { audioContext: sharedCtx });
+      m.onTick((...a) => ticks.push(a));
+      const sec = m.playBar(240, 1);
+      await sleep(strict ? 1400 : 3000);
+      report('playBar: 4 ticks, downbeat first, total=4',
+        JSON.stringify(ticks) === JSON.stringify([[0, 4, true], [1, 4, false], [2, 4, false], [3, 4, false]]),
+        JSON.stringify(ticks));
+      report('playBar: returns bar duration (1.0s @240)', sec === 1, `${sec}s`);
+      report('playBar: clicks scheduled as oscillators', oscCount() - o0 >= 20, `${oscCount() - o0} oscillators created by suite`);
+    }
+    if (strict) { // only meaningful with a live audio clock
+      const stamps = [];
+      const m = new Metronome(300, { audioContext: sharedCtx }); // 200ms/beat
+      m.onTick(() => stamps.push(performance.now()));
+      await watchdog(m.start({ bars: 2 }), 5000); // 8 beats
+      const deltas = stamps.slice(1).map((s, i) => s - stamps[i]);
+      const worst = Math.max(...deltas.map(d => Math.abs(d - 200)));
+      report('strict timing: beat intervals within 25ms', deltas.length === 7 && worst < 25,
+        `${deltas.length} intervals, worst ${worst.toFixed(1)}ms off 200ms`);
+    }
+  }
+
+  R.done = true;
+  R.summary = `${R.pass} pass, ${R.fail} fail, ${R.skip} skip, consoleErrors=${R.consoleErrors.length}`;
+  document.getElementById('st-summary').textContent = R.summary;
+  document.title = R.fail === 0 && R.consoleErrors.length === 0 ? 'AUTOTEST PASS' : 'AUTOTEST FAIL';
+}
+document.getElementById('st-run').addEventListener('click', () => runSuite().catch(e => {
+  R.done = true; R.fail++; R.summary = 'suite crashed: ' + e.message;
+  document.getElementById('st-summary').textContent = R.summary;
+  document.title = 'AUTOTEST FAIL';
+}));
+if (new URLSearchParams(location.search).has('autotest')) {
+  runSuite().catch(e => { R.done = true; R.fail++; R.summary = 'suite crashed: ' + e.message; document.title = 'AUTOTEST FAIL'; });
+}
+</script>
+</body>
+</html>
