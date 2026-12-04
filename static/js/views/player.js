@@ -568,7 +568,9 @@ async function loadTabFor(song) {
     S.atApi = null;
     return;
   }
-  box.innerHTML = '<div class="at-loading">Loading tab…</div>';
+  box.innerHTML = `
+    <div style="color:var(--dim);padding:10px 0 4px">Loading tab…</div>
+    <div class="progress-row" style="margin-top:0"><div class="progress-track"><div class="progress-fill indet"></div></div></div>`;
   try {
     // fresh container so alphaTab re-inits cleanly
     box.innerHTML = '';

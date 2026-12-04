@@ -47,8 +47,15 @@ All JSON unless noted. Errors: `{"error": "..."}` with 4xx/5xx.
 - `POST /api/media/upload-tab` multipart (field `file`) → saves to `data/uploads/`,
   returns `{tabFile:"uploads/<name>"}`
 - `POST /api/media/upload-audio` multipart (`file`) → returns `{audioFile:"audio/<name>", duration:<sec>}`
-- `POST /api/audio/spotdl` body `{query}` (Spotify URL or "Artist - Title") → runs spotdl
-  (CLI in repo `venv/`) into `data/audio/`, returns `{audioFile, duration, title}`
+- `POST /api/audio/spotdl` body `{query}` (Spotify URL or "Artist - Title") → LEGACY sync spotdl
+  download into `data/audio/`, returns `{audioFile, duration, title}` (kept for compat/tests)
+- `POST /api/download` body `{query, songId?}` → starts a BACKGROUND spotdl job
+  (max 2 concurrent via semaphore, others queued), returns `{jobId, job}` immediately
+- `GET  /api/jobs` → `[{id, query, songId, status: queued|running|done|error, progress 0-100,
+  message, audioFile, duration, title, error, createdAt}]` newest first — progress parsed
+  from spotdl's own output; `songId` is client metadata echoed back so the frontend can
+  attach the bar to a song card
+- `GET  /api/jobs/{id}` → single job
 - `GET  /api/media/{path}` → serves `data/<path>` (audio + tabs; range request support for audio!)
 - `DELETE /api/media/{path}` → deletes file
 - State.song shape: `{id, title, artist, duration?, audioFile?, tabFile?, tabSource:{type:"songsterr"|"upload", songId?, trackId?}, tabOverrideTex?, tuning:[...], audioOffsetMs:0, notes:[{id, t:<sec>, text, color?}], tempoBpm?}`

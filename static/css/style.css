@@ -226,6 +226,27 @@ kbd {
 .note-row .note-actions { display: flex; gap: 4px; }
 .section-h { font-size: .8rem; text-transform: uppercase; letter-spacing: .08em; color: var(--dim); margin: 0 0 8px; }
 
+/* progress bars (determinate + indeterminate) */
+.progress-track {
+  height: 6px; background: var(--bg3); border-radius: 4px;
+  overflow: hidden; position: relative; flex: 1;
+}
+.progress-fill {
+  height: 100%; background: var(--amber); border-radius: 4px;
+  width: 0%; transition: width .4s ease;
+}
+.progress-fill.indet {
+  width: 34%;
+  animation: bar-slide 1.2s ease-in-out infinite;
+}
+@keyframes bar-slide {
+  0% { margin-left: -34%; }
+  100% { margin-left: 100%; }
+}
+.progress-row { display: flex; align-items: center; gap: 10px; margin-top: 8px; }
+.progress-label { color: var(--dim); font-size: .82rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 240px; }
+.progress-pct { color: var(--dim); font-size: .82rem; font-family: monospace; min-width: 38px; text-align: right; }
+
 /* toast */
 #toast-host { position: fixed; bottom: 18px; left: 50%; transform: translateX(-50%); z-index: 90; display: flex; flex-direction: column; gap: 8px; align-items: center; }
 .toast {

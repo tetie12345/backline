@@ -11,7 +11,10 @@ Implements the "Server API contract" from SPEC.md:
   POST   /api/media/songsterr-tab/{songId}       -> idempotent tab cache fetch
   POST   /api/media/upload-tab                   multipart field "file" -> data/uploads/
   POST   /api/media/upload-audio                 multipart field "file" -> data/audio/
-  POST   /api/audio/spotdl                       {query} -> data/audio/ via spotdl
+  POST   /api/audio/spotdl                       {query} -> data/audio/ via spotdl (sync)
+  POST   /api/download                           {query, songId?} -> {jobId} background download
+  GET    /api/jobs                               -> all download jobs (id/status/progress/result)
+  GET    /api/jobs/{id}                          -> one download job
   GET    /api/media/{path}                       -> serves data/<path> (Range supported)
   DELETE /api/media/{path}                       -> deletes data/<path>
 
@@ -28,6 +31,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
@@ -641,6 +645,151 @@ async def upload_audio(file: UploadFile = File(...)):
         while chunk := await file.read(1024 * 1024):
             f.write(chunk)
     return {"audioFile": f"audio/{dest.name}", "duration": _ffprobe_duration(dest)}
+
+
+# ---------------------------------------------------------------------------
+# background download jobs (spotdl runs in a thread, progress via stderr)
+# ---------------------------------------------------------------------------
+
+_JOBS: dict[str, dict[str, Any]] = {}
+_JOBS_LOCK = threading.Lock()
+_JOB_SLOTS = threading.Semaphore(2)  # max concurrent spotdl processes
+_AUDIO_EXTS = {".mp3", ".m4a", ".ogg", ".opus", ".wav", ".flac"}
+_PROGRESS_RE = re.compile(r"(\d{1,3})%")
+
+
+def _new_job(query: str, song_id: Optional[str]) -> dict[str, Any]:
+    job: dict[str, Any] = {
+        "id": uuid.uuid4().hex[:10],
+        "query": query,
+        "songId": song_id,
+        "status": "queued",       # queued | running | done | error
+        "progress": 0,
+        "message": "Queued",
+        "audioFile": None,
+        "duration": None,
+        "title": None,
+        "error": None,
+        "createdAt": time.time(),
+    }
+    with _JOBS_LOCK:
+        # keep the list bounded: drop oldest terminal jobs beyond 40
+        terminal = [j for j in _JOBS.values() if j["status"] in ("done", "error")]
+        if len(terminal) > 40:
+            for j in sorted(terminal, key=lambda x: x["createdAt"])[: len(terminal) - 40]:
+                _JOBS.pop(j["id"], None)
+        _JOBS[job["id"]] = job
+    return job
+
+
+def _job_public(job: dict[str, Any]) -> dict[str, Any]:
+    keys = ("id", "query", "songId", "status", "progress", "message",
+            "audioFile", "duration", "title", "error", "createdAt")
+    return {k: job.get(k) for k in keys}
+
+
+def _newest_audio_file(before: set[str], started: float) -> Optional[Path]:
+    produced = sorted(
+        (p for p in AUDIO_DIR.iterdir()
+         if p.is_file() and p.name not in before and p.suffix.lower() in _AUDIO_EXTS),
+        key=lambda p: p.stat().st_mtime,
+    )
+    if produced:
+        return produced[-1]
+    fallback = sorted(
+        (p for p in AUDIO_DIR.iterdir() if p.is_file() and p.stat().st_mtime >= started),
+        key=lambda p: p.stat().st_mtime,
+    )
+    return fallback[-1] if fallback else None
+
+
+def _run_spotdl_job(job: dict[str, Any]) -> None:
+    with _JOB_SLOTS:
+        if job["status"] == "error":  # cancelled while queued
+            return
+        job["status"] = "running"
+        job["message"] = "Starting downloader…"
+        before = {p.name for p in AUDIO_DIR.iterdir()}
+        started = time.time()
+        cmd = [_spotdl_bin(), "download", job["query"], "--output", str(AUDIO_DIR), "--threads", "1"]
+        try:
+            proc = subprocess.Popen(
+                cmd, cwd=str(BASE_DIR), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, errors="replace", bufsize=1,
+            )
+            assert proc.stdout is not None
+            carry = ""
+            while True:
+                chunk = proc.stdout.read(256)
+                if not chunk:
+                    break
+                carry += chunk
+                # tqdm updates in place with \r; treat \r and \n as line ends
+                lines = re.split(r"[\r\n]", carry)
+                carry = lines[-1]
+                for line in lines[:-1]:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    m = _PROGRESS_RE.search(line)
+                    if m:
+                        pct = min(99, max(0, int(m.group(1))))
+                        job["progress"] = max(job["progress"], pct)
+                        low = line.lower()
+                        if "download" in low or "searching" in low:
+                            job["message"] = line[:120]
+                        elif not str(job["message"]).startswith(("Downloading", "Converting", "Found")):
+                            job["message"] = line[:120]
+                if time.time() - started > SPOTDL_TIMEOUT:
+                    proc.kill()
+                    raise TimeoutError("spotdl timed out")
+            code = proc.wait(timeout=30)
+            if code != 0:
+                raise RuntimeError("spotdl failed (exit %s)" % code)
+            dest = _newest_audio_file(before, started)
+            if dest is None:
+                raise RuntimeError("spotdl produced no audio file")
+            title = dest.stem
+            if " - " in title:
+                title = title.split(" - ", 1)[1]
+            job["audioFile"] = f"audio/{dest.name}"
+            job["duration"] = _ffprobe_duration(dest)
+            job["title"] = title
+            job["progress"] = 100
+            job["message"] = "Done"
+            job["status"] = "done"
+        except Exception as e:  # noqa: BLE001 — surfaced verbatim to the client
+            job["status"] = "error"
+            job["message"] = "Failed"
+            job["error"] = str(e)[:300]
+
+
+@app.post("/api/download")
+def start_download(body: dict = Body(...)):
+    """Start a background spotdl job: {query, songId?} -> {jobId}."""
+    query = str(_first(body, "query", default="") or "").strip()
+    if not query:
+        raise HTTPException(status_code=400, detail="body must include query (Spotify URL or 'Artist - Title')")
+    song_id = body.get("songId")
+    job = _new_job(query, str(song_id) if song_id else None)
+    threading.Thread(target=_run_spotdl_job, args=(job,), daemon=True).start()
+    return {"jobId": job["id"], "job": _job_public(job)}
+
+
+@app.get("/api/jobs")
+def list_jobs():
+    with _JOBS_LOCK:
+        jobs = sorted(_JOBS.values(), key=lambda j: j["createdAt"], reverse=True)
+    return [_job_public(j) for j in jobs]
+
+
+@app.get("/api/jobs/{job_id}")
+def get_job(job_id: str):
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+    if not job:
+        raise HTTPException(status_code=404, detail="job not found")
+    return _job_public(job)
 
 
 @app.post("/api/audio/spotdl")

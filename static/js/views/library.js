@@ -2,6 +2,7 @@
 import { API, api, store, toast, fmtTime, tuningName, sameTuning } from '../api.js';
 import { openModal, closeModal, navigate } from '../app.js';
 import { AT } from '../tabs/alphatab.js'; // tab editor preview only (render, no sound)
+import { watchJobs, startDownload } from '../jobs.js';
 
 export function renderLibrary(host) {
   host.innerHTML = `
@@ -14,6 +15,52 @@ export function renderLibrary(host) {
   `;
   drawSongs();
   document.getElementById('add-song-btn').addEventListener('click', openAddWizard);
+  if (_jobsUnsub) _jobsUnsub();
+  _jobsUnsub = watchJobs(onJobsUpdate);
+}
+
+let _jobsUnsub = null;
+const _handledJobs = new Set();
+
+function onJobsUpdate(jobs) {
+  for (const j of jobs) {
+    if (!j.songId) continue;
+    if ((j.status === 'done' || j.status === 'error') && _handledJobs.has(j.id)) continue;
+    const song = store.song(j.songId);
+    if (!song) continue;
+    if (j.status === 'running' || j.status === 'queued') {
+      updateCardProgress(j);
+    } else if (j.status === 'done') {
+      _handledJobs.add(j.id);
+      song.audioFile = j.audioFile;
+      song.duration = j.duration;
+      store.save();
+      toast(`Audio ready: “${song.title}” 🎧`);
+      drawSongs();
+    } else if (j.status === 'error') {
+      _handledJobs.add(j.id);
+      toast(`Download failed for “${song.title}”: ${j.error || 'unknown error'}`, true);
+      drawSongs();
+    }
+  }
+  // live bar updates for still-running jobs
+  for (const j of jobs.filter(x => x.status === 'running' || x.status === 'queued')) {
+    updateCardProgress(j);
+  }
+}
+
+function updateCardProgress(job) {
+  const card = document.querySelector(`[data-song-id="${job.songId}"] .job-slot`);
+  if (!card) return;
+  const pct = job.status === 'done' ? 100 : (job.progress || 0);
+  const indet = job.progress > 0 && job.progress < 8; // early: real % may not have arrived
+  card.innerHTML = `
+    <div class="progress-row">
+      <div class="progress-track"><div class="progress-fill ${indet ? 'indet' : ''}" style="width:${indet ? 34 : pct}%"></div></div>
+      <span class="progress-pct">${pct}%</span>
+    </div>
+    <div class="progress-label" title="${esc(job.message || '')}">${esc(job.message || 'Downloading…')}</div>
+  `;
 }
 
 function drawSongs() {
@@ -29,6 +76,7 @@ function drawSongs() {
   for (const s of songs) {
     const card = document.createElement('div');
     card.className = 'card song-card';
+    card.dataset.songId = s.id;
     card.innerHTML = `
       <div class="title">${esc(s.title)}</div>
       <div class="artist">${esc(s.artist || '')}</div>
@@ -42,6 +90,7 @@ function drawSongs() {
         ${s.tabFile || s.tabOverrideTex ? '<span class="badge ok">tab ✓</span>' : '<span class="badge missing">no tab</span>'}
         ${s.notes?.length ? `<span class="badge warn">${s.notes.length} note${s.notes.length > 1 ? 's' : ''}</span>` : ''}
       </div>
+      <div class="job-slot"></div>
     `;
     card.addEventListener('click', () => openEditSong(s.id));
     grid.appendChild(card);
@@ -92,7 +141,9 @@ function openAddWizard() {
       const q = input.value.trim();
       if (!q) return;
       const res = document.getElementById('wiz-results');
-      res.innerHTML = '<div style="color:var(--dim);padding:10px">Searching…</div>';
+      res.innerHTML = `
+        <div style="color:var(--dim);padding:10px 0 4px">Searching Songsterr…</div>
+        <div class="progress-row" style="margin-top:0"><div class="progress-track"><div class="progress-fill indet"></div></div></div>`;
       try {
         const hits = await API.songsterrSearch(q);
         res.innerHTML = '';
@@ -124,7 +175,9 @@ function openAddWizard() {
   // ---- step 2: pick guitar part ----
   async function wizardTracks(hit) {
     pill(2);
-    body().innerHTML = '<div style="color:var(--dim);padding:10px">Loading track list…</div>';
+    body().innerHTML = `
+      <div style="color:var(--dim);padding:10px 0 4px">Loading track list…</div>
+      <div class="progress-row" style="margin-top:0"><div class="progress-track"><div class="progress-fill indet"></div></div></div>`;
     try {
       if (hit.upload) {
         wiz.tabFile = hit.tabFile;
@@ -183,6 +236,9 @@ function openAddWizard() {
       if (!wiz.pickedTrack) return;
       nextBtn.disabled = true;
       nextBtn.textContent = 'Fetching tab…';
+      body().insertAdjacentHTML('beforeend', `
+        <div class="progress-row" id="wiz-tab-progress"><div class="progress-track"><div class="progress-fill indet"></div></div>
+        <span class="progress-label">downloading & converting the tab</span></div>`);
       try {
         if (!wiz.tabFile && wiz.songId != null) {
           // fetch AFTER the pick so the alphaTex fallback converts exactly this part
@@ -205,12 +261,13 @@ function openAddWizard() {
     const t = wiz.pickedTrack;
     body().innerHTML = `
       <div style="color:var(--dim);margin-bottom:10px">Last step — Backline practices with the real recording, so it needs the song audio.
-      A downloaded copy plays offline with zero stutter.</div>
+      A downloaded copy plays offline with zero stutter. <strong style="color:var(--amber)">Downloads run in the
+      background</strong> — you can keep adding songs while it finishes.</div>
       <div class="section-h">Download from Spotify</div>
       <div style="display:flex;gap:8px">
         <input type="text" id="wiz-spotify" placeholder="Spotify link, or &quot;Artist - Song&quot;" style="flex:1"
                value="${wiz.meta ? esc(wiz.meta.artist + ' - ' + wiz.meta.title) : ''}">
-        <button class="btn primary" id="wiz-dl-btn">Download</button>
+        <button class="btn primary" id="wiz-dl-btn">Download in background</button>
       </div>
       <div style="color:var(--dim);font-size:.85rem;margin-top:6px">Pre-filled from the tab — edit if the recording differs (live version, alternate take…).</div>
       <div class="section-h" style="margin-top:16px">Or upload an audio file</div>
@@ -218,25 +275,27 @@ function openAddWizard() {
         <input type="file" id="wiz-audio" accept="audio/*" style="flex:1;color:var(--dim)">
         <button class="btn" id="wiz-audio-btn">Upload</button>
       </div>
+      <div id="wiz-upload-progress"></div>
       <div style="display:flex;gap:8px;margin-top:16px;justify-content:space-between">
         <button class="btn ghost" id="wiz-back">← Back</button>
         <button class="btn ghost" id="wiz-skip" title="song is saved but will be skipped until it has audio">Add without audio (add later) →</button>
       </div>
     `;
-    const finish = (audioInfo) => saveSong(audioInfo);
-    document.getElementById('wiz-skip').addEventListener('click', () => finish(null));
+    document.getElementById('wiz-skip').addEventListener('click', () => saveSong(null));
     document.getElementById('wiz-back').addEventListener('click', () => wizardTracks(wiz.meta ? { songId: wiz.songId } : { upload: true, tabFile: wiz.tabFile, title: '…' }));
     document.getElementById('wiz-dl-btn').addEventListener('click', async () => {
       const q = document.getElementById('wiz-spotify').value.trim();
       if (!q) return;
       const btn = document.getElementById('wiz-dl-btn');
-      btn.disabled = true; btn.textContent = 'Downloading…';
+      btn.disabled = true; btn.textContent = 'Starting…';
+      // save the song now, download runs in the background — progress bar
+      // appears on the song card in the library
+      const song = await saveSong(null);
+      if (!song) { btn.disabled = false; btn.textContent = 'Download in background'; return; }
       try {
-        const info = await API.spotdl(q);
-        finish(info);
+        await startDownload(q, song.id);
       } catch (e) {
-        toast(e.message, true);
-        btn.disabled = false; btn.textContent = 'Download';
+        toast('Could not start download: ' + e.message, true);
       }
     });
     document.getElementById('wiz-audio-btn').addEventListener('click', async () => {
@@ -244,7 +303,22 @@ function openAddWizard() {
       if (!f) return toast('Choose a file first', true);
       const btn = document.getElementById('wiz-audio-btn');
       btn.disabled = true; btn.textContent = 'Uploading…';
-      try { finish(await API.uploadAudio(f)); } catch (e) { toast(e.message, true); btn.disabled = false; btn.textContent = 'Upload'; }
+      const slot = document.getElementById('wiz-upload-progress');
+      slot.innerHTML = `
+        <div class="progress-row">
+          <span class="progress-label">${esc(f.name)}</span>
+          <div class="progress-track"><div class="progress-fill" id="up-fill" style="width:0%"></div></div>
+          <span class="progress-pct" id="up-pct">0%</span>
+        </div>`;
+      try {
+        const info = await API.uploadAudioProgress(f, pct => {
+          const fill = document.getElementById('up-fill');
+          const pctEl = document.getElementById('up-pct');
+          if (fill) fill.style.width = pct + '%';
+          if (pctEl) pctEl.textContent = pct + '%';
+        });
+        saveSong(info);
+      } catch (e) { toast(e.message, true); btn.disabled = false; btn.textContent = 'Upload'; }
     });
   }
 
@@ -265,11 +339,12 @@ function openAddWizard() {
       tempoBpm: null,
     };
     store.state.songs.push(song);
-    try { await store.save(); } catch (e) { toast('Save failed: ' + e.message, true); return; }
+    try { await store.save(); } catch (e) { toast('Save failed: ' + e.message, true); return null; }
     closeModal();
     toast(`“${song.title}” added to your library 🤘`);
     drawSongs();
     navigate('library');
+    return song;
   }
 
   wizardSearch(); // render step 1 LAST: helpers above are initialized by now
@@ -368,8 +443,9 @@ async function openAudioReplace(s) {
     <div style="display:flex;flex-direction:column;gap:12px">
       <div style="display:flex;gap:8px">
         <input type="text" id="ar-q" placeholder="Spotify link or &quot;Artist - Song&quot;" value="${esc(s.artist + ' - ' + s.title)}" style="flex:1">
-        <button class="btn primary" id="ar-dl">Download</button>
+        <button class="btn primary" id="ar-dl">Download in background</button>
       </div>
+      <div style="color:var(--dim);font-size:.85rem">The download runs in the background — the song card shows live progress.</div>
       <div style="display:flex;gap:8px;align-items:center">
         <input type="file" id="ar-f" accept="audio/*" style="flex:1;color:var(--dim)">
         <button class="btn" id="ar-up">Upload</button>
@@ -378,9 +454,13 @@ async function openAudioReplace(s) {
   `);
   document.getElementById('ar-dl').addEventListener('click', async () => {
     const q = document.getElementById('ar-q').value.trim(); if (!q) return;
-    const b = document.getElementById('ar-dl'); b.disabled = true; b.textContent = 'Downloading…';
-    try { s.audioFile = (await API.spotdl(q)).audioFile; await store.save(); closeModal(); drawSongs(); }
-    catch (e) { toast(e.message, true); b.disabled = false; b.textContent = 'Download'; }
+    const b = document.getElementById('ar-dl'); b.disabled = true; b.textContent = 'Starting…';
+    try {
+      await startDownload(q, s.id);
+      closeModal();
+      navigate('library');
+      toast(`Downloading “${s.title}” in the background`);
+    } catch (e) { toast(e.message, true); b.disabled = false; b.textContent = 'Download in background'; }
   });
   document.getElementById('ar-up').addEventListener('click', async () => {
     const f = document.getElementById('ar-f').files[0]; if (!f) return toast('Choose a file', true);

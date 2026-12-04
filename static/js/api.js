@@ -29,6 +29,23 @@ export const API = {
     return api('/api/media/upload-audio', { method: 'POST', body: fd });
   },
   spotdl: (query) => api('/api/audio/spotdl', { method: 'POST', body: { query } }),
+  download: (query, songId) => api('/api/download', { method: 'POST', body: { query, songId } }),
+  jobs: () => api('/api/jobs'),
+  uploadAudioProgress: (file, onProgress) => new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/media/upload-audio');
+    xhr.responseType = 'json';
+    xhr.upload.addEventListener('progress', e => {
+      if (e.lengthComputable && onProgress) onProgress(Math.round(e.loaded / e.total * 100));
+    });
+    xhr.addEventListener('load', () => {
+      if (xhr.status >= 200 && xhr.status < 300) resolve(xhr.response);
+      else reject(new Error((xhr.response && xhr.response.error) || `upload failed (${xhr.status})`));
+    });
+    xhr.addEventListener('error', () => reject(new Error('upload failed (network)')));
+    const fd = new FormData(); fd.append('file', file);
+    xhr.send(fd);
+  }),
   mediaUrl: (p) => `/api/media/${p}`,
 };
 
