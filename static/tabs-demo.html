@@ -1,0 +1,550 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Backline — alphaTab module demo</title>
+<style>
+  :root { color-scheme: dark; }
+  body { background:#16181d; color:#d6dae2; font: 14px/1.45 system-ui, sans-serif; margin:0; padding:16px 20px 60px; }
+  h1 { font-size:20px; margin:0 0 4px; } h2 { font-size:14px; margin:0 0 8px; color:#8ab4f8; }
+  a { color:#8ab4f8; }
+  .panel { border:1px solid #2c313a; border-radius:8px; padding:10px 12px; margin:12px 0; background:#1d2027; }
+  .panel h2 { margin-top:0; }
+  button { background:#2b3040; color:#d6dae2; border:1px solid #3a4050; border-radius:6px; padding:4px 10px; cursor:pointer; }
+  button:hover { background:#373d50; }
+  input[type=text], input[type=number] { background:#12141a; border:1px solid #3a4050; color:#d6dae2; border-radius:4px; padding:3px 6px; }
+  #viewport { height:440px; overflow:auto; border:1px solid #2c313a; border-radius:8px; background:#14161b; position:relative; }
+  #at { min-height:60px; }
+  #at2 { height:240px; overflow:auto; border:1px solid #2c313a; border-radius:8px; background:#14161b; margin-top:10px; }
+  /* alphaTab player visuals (standard snippet, tuned dark) */
+  .at-cursor-bar { background: rgba(138,180,248,0.18); }
+  .at-selection div { background: rgba(64,128,255,0.12); }
+  .at-cursor-beat { background: rgba(138,180,248,0.35); width:3px; }
+  table.tracks { border-collapse:collapse; width:100%; }
+  table.tracks td, table.tracks th { border-bottom:1px solid #2c313a; padding:3px 8px; text-align:left; white-space:nowrap; }
+  #log { max-height:340px; overflow:auto; background:#12141a; border:1px solid #2c313a; border-radius:6px; padding:8px; font:12px/1.5 ui-monospace, monospace; white-space:pre-wrap; }
+  .ok { color:#7dd87d; } .fail { color:#ff7b72; font-weight:600; } .warn { color:#e3b341; } .info { color:#9aa4b2; }
+  .row { display:flex; gap:14px; align-items:center; flex-wrap:wrap; margin:4px 0; }
+  #pos, #beat { font-family: ui-monospace, monospace; }
+</style>
+</head>
+<body>
+<h1>alphaTab module demo</h1>
+<p class="info">Module: <code>static/js/tabs/alphatab.js</code> · version <span id="ver">?</span> ·
+contract: SPEC.md “alphaTab module contract (tabs agent)”</p>
+
+<section class="panel">
+  <h2>Load</h2>
+  <div class="row">
+    <label>File URL <input type="text" id="fileUrl" size="55" value="tabs-demo-assets/iron-waltz.gp"></label>
+    <label><input type="checkbox" id="minimal"> minimal (rendering only)</label>
+    <label><input type="checkbox" id="useExternal"> external &lt;audio&gt; drives cursor</label>
+    <button id="btnLoad">Load</button>
+    <button id="btnLoadTex">Load alphaTex</button>
+    <button id="btnDestroy">Destroy</button>
+  </div>
+</section>
+
+<section class="panel">
+  <h2>Transport (synth playback)</h2>
+  <div class="row">
+    <button id="btnPlay">Play</button>
+    <button id="btnPause">Pause</button>
+    <button id="btnStop">Stop</button>
+    <label>Tempo <input type="range" id="tempo" min="25" max="200" value="100"> <span id="tempoVal">100%</span></label>
+    <label>Metronome <input type="checkbox" id="metro" checked></label>
+    <label>Count-in <input type="checkbox" id="countin"></label>
+    <span id="pos">pos: -</span>
+    <span id="beat">beat: -</span>
+    <span id="state">state: -</span>
+  </div>
+</section>
+
+<section class="panel">
+  <h2>External media sync (&lt;audio&gt; → cursor)</h2>
+  <div class="row">
+    <audio id="audio" controls preload="auto" src="tabs-demo-assets/tone-30s.mp3" style="height:32px"></audio>
+  </div>
+  <div class="row">
+    <button id="btnWire">Wire audio → cursor (fresh load w/ externalMedia)</button>
+    <label>seekMs <input type="number" id="seekMs" value="5000" step="500"> <button id="btnSeekMs">seekMs()</button></label>
+    <label>audio.currentTime=<input type="number" id="audioSeek" value="10" step="0.5">s <button id="btnAudioSeek">set</button></label>
+  </div>
+</section>
+
+<section class="panel">
+  <h2>Tracks (api.tracks())</h2>
+  <div id="tracks" class="info">load a file first</div>
+</section>
+
+<div id="viewport"><div id="at"></div></div>
+<div id="at2"></div>
+
+<section class="panel">
+  <h2>Self-test</h2>
+  <div class="row">
+    <button id="btnTest">Run self-test</button>
+    <span id="testSummary" class="info">idle — runs automatically with ?autotest</span>
+  </div>
+  <pre id="log"></pre>
+</section>
+
+<script type="module">
+import { AT, SOUND_FONT_URL, AT_VERSION, midiToNoteName } from './js/tabs/alphatab.js';
+
+document.getElementById('ver').textContent = AT_VERSION;
+
+/* ------------------------------------------------------------------ */
+/* interactive wiring                                                  */
+/* ------------------------------------------------------------------ */
+let api = null;
+const viewport = document.getElementById('viewport');
+const container = document.getElementById('at');
+const audio = document.getElementById('audio');
+const $ = (id) => document.getElementById(id);
+
+function fmtTracks(list) {
+  if (!list || !list.length) return 'no tracks';
+  const rows = list.map(t =>
+    `#${t.index} "${t.name}" instr=${t.instrument} (${t.instrumentName})` +
+    ` guitar=${t.isGuitar} perc=${t.isPercussion} strings=${t.strings}` +
+    ` tuning=[${t.tuning.join(',')}] vol=${t.volume.toFixed(2)} muted=${t.muted} solo=${t.solo}`);
+  return rows.join('\n');
+}
+
+function renderTracksPanel() {
+  const el = $('tracks');
+  el.innerHTML = '';
+  const list = api ? api.tracks() : [];
+  if (!list.length) { el.textContent = 'no tracks'; return; }
+  const tbl = document.createElement('table');
+  tbl.className = 'tracks';
+  tbl.innerHTML = '<tr><th>#</th><th>name</th><th>instr</th><th>guitar</th><th>strings</th><th>tuning</th><th>show</th></tr>';
+  for (const t of list) {
+    const tr = document.createElement('tr');
+    const btn = document.createElement('button');
+    btn.textContent = 'show only';
+    btn.onclick = () => { api.showOnlyTrack(t.index); };
+    tr.innerHTML = `<td>${t.index}</td><td>${t.name}</td><td>${t.instrumentName}</td>` +
+      `<td>${t.isGuitar}</td><td>${t.strings}</td><td>${t.tuning.join(' ')}</td>`;
+    const td = document.createElement('td'); td.appendChild(btn); tr.appendChild(td);
+    tbl.appendChild(tr);
+  }
+  el.appendChild(tbl);
+}
+
+async function doLoad() {
+  if (api) api.destroy();
+  container.textContent = '';
+  const opts = {};
+  if ($('minimal').checked) opts.minimal = true;
+  if ($('useExternal').checked) opts.externalMedia = audio;
+  if (!$('metro').checked) opts.metronomeVolume = 0; else opts.metronomeVolume = 1;
+  if ($('countin').checked) opts.countInVolume = 1;
+  opts.scrollElement = viewport;
+  api = await AT.load($('fileUrl').value, container, opts);
+  window.__at = api;
+  renderTracksPanel();
+  $('pos').textContent = `pos: dur=${(api.durationMs()/1000).toFixed(1)}s ticks=${api.totalTicks()} bpm=${api.tempoBpm()}`;
+  return api;
+}
+
+$('btnLoad').onclick = () => doLoad().catch(e => alert('load failed: ' + e.message));
+$('btnDestroy').onclick = () => { if (api) { api.destroy(); api = null; renderTracksPanel(); } };
+$('btnLoadTex').onclick = () => {
+  const tex = '\\tempo 120 \\ts 4 4\n3.3.8 4.3.8 5.3.8 | 3.3.8 4.3.8 5.3.8 | r .4 r .4';
+  AT.loadTex(tex, container, { scrollElement: viewport }).then(a => {
+    api = a; renderTracksPanel();
+    $('pos').textContent = `tex loaded: dur=${(api.durationMs()/1000).toFixed(2)}s ticks=${api.totalTicks()} bpm=${api.tempoBpm()}`;
+  }).catch(e => alert('loadTex failed: ' + e.message));
+};
+$('btnPlay').onclick = () => api && api.play();
+$('btnPause').onclick = () => api && api.pause();
+$('btnStop').onclick = () => api && api.stop();
+$('tempo').oninput = (e) => {
+  const s = e.target.value / 100;
+  $('tempoVal').textContent = e.target.value + '%';
+  api && api.setTempo(s);
+};
+$('metro').onchange = (e) => api && api.setMetronomeVolume(e.target.checked ? 1 : 0);
+$('countin').onchange = (e) => api && api.setCountInVolume(e.target.checked ? 1 : 0);
+
+$('btnWire').onclick = async () => {
+  if (api) api.destroy();
+  container.textContent = '';
+  api = await AT.load($('fileUrl').value, container, {
+    externalMedia: audio, scrollElement: viewport, soundFontUrl: null,
+  });
+  renderTracksPanel();
+  $('pos').textContent = `external mode wired (dur=${(api.durationMs()/1000).toFixed(1)}s)`;
+};
+$('btnSeekMs').onclick = () => api && api.seekMs(parseFloat($('seekMs').value));
+$('btnAudioSeek').onclick = () => { audio.currentTime = parseFloat($('audioSeek').value); };
+
+/* live position readout + metronome counter */
+setInterval(() => {
+  if (!api) return;
+  $('pos').textContent = `pos: ${(api.positionSeconds()).toFixed(2)}s tick=${api.tickPosition()} ` +
+    `dur=${(api.durationMs()/1000).toFixed(1)}s ticks=${api.totalTicks()} bpm=${api.tempoBpm()}`;
+}, 250);
+
+/* ------------------------------------------------------------------ */
+/* self test                                                           */
+/* ------------------------------------------------------------------ */
+const RESULTS = { results: [], done: false, started: null, version: AT_VERSION };
+window.__AT_DEMO_RESULTS = RESULTS;
+window.__AT_DEMO_ERRORS = [];
+window.addEventListener('error', (e) => window.__AT_DEMO_ERRORS.push(String(e.message || e)));
+
+const logEl = $('log');
+function logline(cls, text) {
+  const line = document.createElement('div');
+  line.className = cls;
+  line.textContent = text;
+  logEl.appendChild(line);
+  logEl.scrollTop = logEl.scrollHeight;
+}
+function check(name, ok, detail = '', soft = false) {
+  const entry = { name, ok: !!ok, warn: !ok && !!soft, detail };
+  RESULTS.results.push(entry);
+  logline(ok ? 'ok' : (soft ? 'warn' : 'fail'),
+    `${ok ? 'PASS' : (soft ? 'WARN' : 'FAIL')} — ${name}${detail ? ' :: ' + detail : ''}`);
+  return ok;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function waitFor(fn, timeout = 15000, interval = 80) {
+  const t0 = performance.now();
+  while (performance.now() - t0 < timeout) {
+    let v = null;
+    try { v = fn(); } catch (e) { /* keep waiting */ }
+    if (v) return v;
+    await sleep(interval);
+  }
+  return null;
+}
+
+/* real multi-track Guitar Pro file, served locally (mirror of
+   alphatab.net/files/iron-waltz.gp) so tests don't depend on external CORS */
+const DEMO_FILE = 'tabs-demo-assets/iron-waltz.gp';
+const TEX_SHORT = '\\tempo 240 \\ts 4 4\n3.3.4 3.3.4 3.3.4 3.3.4 | 3.3.4 3.3.4 3.3.4 3.3.4 |';
+
+async function testMainLoad() {
+  // fresh full load on the demo container
+  if (api) api.destroy();
+  container.textContent = '';
+  const events = { position: [], state: [], metronome: [], ready: 0 };
+  const t0 = performance.now();
+  api = await AT.load(DEMO_FILE, container, { scrollElement: viewport, metronomeVolume: 1 });
+  window.__at = api;
+  const loadMs = Math.round(performance.now() - t0);
+
+  check('A1 load() resolves + renders SVG', !!container.querySelector('svg'),
+    `${loadMs}ms, svg=${container.querySelectorAll('svg').length}`);
+  api.on('position', (ms, tick) => events.position.push([ms, tick]));
+  api.on('state', (s) => events.state.push(s));
+  api.on('metronome', (m) => events.metronome.push(m));
+  api.on('ready', () => events.ready++);
+  api.on('error', (e) => logline('fail', 'unexpected api error event: ' + JSON.stringify(e)));
+
+  const tracks = api.tracks();
+  check('A2 tracks() non-empty + fields', tracks.length > 0 &&
+    tracks.every(t => 'index' in t && 'name' in t && 'instrument' in t && 'isGuitar' in t && 'strings' in t && 'tuning' in t),
+    fmtTracks(tracks));
+  const std = tracks.find(t => t.strings === 6 && t.tuning.join(',') === 'E4,B3,G3,D3,A2,E2');
+  check('A3 standard guitar tuning names present (high→low E4..E2)', !!std,
+    std ? `track #${std.index} "${std.name}"` : 'no 6-string standard-tuning track found: ' + tracks.map(t=>`${t.strings}:${t.tuning.join(',')}`).join(' | '),
+    true);
+
+  const dur = api.durationMs(), ticks = api.totalTicks(), bpm = api.tempoBpm();
+  check('A4 durationMs/totalTicks/tempoBpm sane', dur > 1000 && ticks > 0 && bpm >= 20 && bpm <= 400,
+    `dur=${dur.toFixed(0)}ms ticks=${ticks} bpm=${bpm}`);
+  check('A5 tickAtMs(0) == 0', api.tickAtMs(0) === 0, `got ${api.tickAtMs(0)}`);
+  const t60 = api.tickAtMs(dur * 0.6);
+  check('A6 tickAtMs monotonic', [0.1,0.3,0.5,0.7,0.9].every((f,i,a) =>
+    api.tickAtMs(dur*f) >= api.tickAtMs(dur*(a[i-1]||0))),
+    `t(60%)=${t60}`);
+  let worst = 0;
+  for (const f of [0.1,0.25,0.4,0.5,0.66,0.8,0.95]) {
+    const ms = dur * f, tk = api.tickAtMs(ms);
+    worst = Math.max(worst, Math.abs(api.msAtTick(tk) - ms));
+  }
+  check('A7 ms↔tick round-trip < 15ms', worst < 15, `worst=${worst.toFixed(2)}ms`);
+  check('A8 trackInfo getter alias', Array.isArray(api.trackInfo) && api.trackInfo.length === tracks.length);
+
+  // track visibility
+  const gi = tracks.findIndex(t => t.isGuitar) >= 0 ? tracks.findIndex(t => t.isGuitar) : 0;
+  api.showOnlyTrack(gi);
+  const one = await waitFor(() => api._at.tracks.length === 1, 8000);
+  check('A9 showOnlyTrack renders single track', !!one, `rendered=${api._at.tracks.length}`);
+  const other = (gi + 1) % tracks.length;
+  api.showTrack(other, true);
+  const two = await waitFor(() => api._at.tracks.length === 2, 8000);
+  check('A10 showTrack(i,true) adds track', !!two);
+  api.showAllTracks();
+  const all = await waitFor(() => api._at.tracks.length === tracks.length, 8000);
+  check('A11 showAllTracks restores', !!all);
+
+  // player ready (soundfont + midi)
+  const readyInTime = await waitFor(() => api._at.isReadyForPlayback, 45000);
+  check('A12 playerReady / isReadyForPlayback', !!readyInTime, `ready events=${events.ready}`);
+
+  // metronome + position events during synth playback
+  api.stop();
+  api.play();
+  const gotPositions = await waitFor(() => events.position.length >= 6, 8000);
+  check('A13 synth play() → position events flow', !!gotPositions, `n=${events.position.length} first=${JSON.stringify(events.position[0]||null)}`);
+  const msVals = events.position.map(e => e[0]);
+  const increasing = msVals.every((v, i) => i === 0 || v >= msVals[i-1] - 5);
+  check('A14 position ms increasing', increasing, msVals.slice(0, 8).join(','));
+
+  // tickAtMs vs live playback ticks (validates the tempo map against real playback)
+  let worstLive = 0, worstLiveDetail = '';
+  for (const [ms, tick] of events.position) {
+    const diff = Math.abs(api.tickAtMs(ms) - tick);
+    if (diff > worstLive) { worstLive = diff; worstLiveDetail = `ms=${ms.toFixed(0)} tick=${tick} mapped=${api.tickAtMs(ms)}`; }
+  }
+  check('A15 tickAtMs matches live playback ticks', worstLive <= 40, `worst=${worstLive} ${worstLiveDetail}`);
+
+  // metronome events
+  const gotMetro = await waitFor(() => events.metronome.length >= 2, 8000);
+  check('A16 metronome events fire (synth)', !!gotMetro, `n=${events.metronome.length} first=${JSON.stringify(events.metronome[0]||null)}`, true);
+
+  api.pause();
+  await waitFor(() => events.state[events.state.length - 1] === 'paused', 4000);
+  check('A17 pause() → state "paused" (and "playing" seen during play)',
+    events.state[events.state.length - 1] === 'paused' && events.state.includes('playing'),
+    `states=${events.state.join(',')}`);
+
+  // setTempo
+  api.setTempo(0.5);
+  check('A18 setTempo(0.5) → playbackSpeed 0.5', api._at.playbackSpeed === 0.5, `speed=${api._at.playbackSpeed}`);
+  api.setTempo(1);
+
+  // seek — note: alphaTab's stop() completes asynchronously and resets the
+  // position, so give it a moment before seeking (documented caveat).
+  api.stop();
+  await sleep(500);
+  const seekMsTarget = Math.round(dur * 0.5);
+  api.seekMs(seekMsTarget);
+  await sleep(400);
+  const tickAfterSeek = api.tickPosition();
+  const expectedTick = api.tickAtMs(seekMsTarget);
+  check('A19 seekMs() seeks cursor', Math.abs(tickAfterSeek - expectedTick) <= 480,
+    `seek=${seekMsTarget}ms tick=${tickAfterSeek} expected=${expectedTick}`);
+  const posSec = api.positionSeconds();
+  check('A20 positionSeconds() ≈ seek target', Math.abs(posSec - seekMsTarget/1000) < 1.0, `pos=${posSec.toFixed(2)}s target=${(seekMsTarget/1000).toFixed(2)}s`);
+
+  // auto-scroll: seek near end and play, viewport should scroll right
+  viewport.scrollLeft = 0;
+  api.seekMs(dur * 0.9);
+  api.play();
+  const scrolled = await waitFor(() => viewport.scrollLeft > 100, 8000);
+  api.pause();
+  check('A21 horizontal auto-scroll follows cursor', !!scrolled, `scrollLeft=${Math.round(viewport.scrollLeft)}`, true);
+
+  api.stop();
+  const dbg = api._debug();
+  check('A22 debug: midiMap built + mode synth', dbg.mode === 'synth' && dbg.hasMidiMap,
+    JSON.stringify(dbg));
+}
+
+async function testTexAndFinished() {
+  const c2 = document.getElementById('at2');
+  const t0 = performance.now();
+  const api2 = await AT.loadTex(TEX_SHORT, c2, { scrollElement: c2 });
+  window.__at = api2;
+  const loadMs = Math.round(performance.now() - t0);
+  check('B1 loadTex() renders alphaTex', !!c2.querySelector('svg'), `${loadMs}ms svg=${c2.querySelectorAll('svg').length}`);
+  const dur = api2.durationMs();
+  check('B2 tex duration sane (tempo 240, 2 bars ≈ 2s)', dur > 1000 && dur < 8000, `dur=${dur.toFixed(0)}ms`);
+  let finished = false;
+  api2.on('finished', () => { finished = true; });
+  api2.play();
+  const ok = await waitFor(() => finished, 20000);
+  check('B3 on(\'finished\') fires after synth completes', ok, `dur=${dur.toFixed(0)}ms`);
+  api2.destroy();
+
+  // piecewise tempo map validation: alphaTex with a real tempo change
+  // bar1: 60bpm 4/4 = 4000ms (ticks 0..3840), bar2: 240bpm = 1000ms (3840..7680)
+  const TEMPO_TEX = '\\tempo 60 \\ts 4 4\n3.3.4 3.3.4 3.3.4 3.3.4 |\n\\tempo 240\n3.3.4 3.3.4 3.3.4 3.3.4 |';
+  const api2b = await AT.loadTex(TEMPO_TEX, c2, { scrollElement: c2 });
+  const dur2 = api2b.durationMs();
+  check('B4 tempo-change tex: duration ≈ 5000ms', Math.abs(dur2 - 5000) < 150, `dur=${dur2.toFixed(0)}ms`);
+  const t2000 = api2b.tickAtMs(2000);
+  check('B5 tickAtMs(2000) ≈ 1920 (bar1 @60bpm)', Math.abs(t2000 - 1920) <= 30, `got ${t2000}`);
+  const t4500 = api2b.tickAtMs(4500);
+  check('B6 tickAtMs(4500) ≈ 5760 (bar2 @240bpm, honors tempo change)', Math.abs(t4500 - 5760) <= 60, `got ${t4500}`);
+  const rt2 = Math.abs(api2b.msAtTick(t4500) - 4500);
+  check('B7 round-trip through tempo change < 15ms', rt2 < 15, `err=${rt2.toFixed(2)}ms`);
+  api2b.destroy();
+}
+
+async function testExternalMedia() {
+  const wrap = document.getElementById('viewport2wrap');
+  const c3 = document.createElement('div');
+  c3.style.height = '200px'; c3.style.overflow = 'auto'; c3.style.border = '1px solid #2c313a';
+  wrap.appendChild(c3);
+  const audio2 = document.createElement('audio');
+  audio2.controls = true;
+  audio2.src = 'tabs-demo-assets/tone-30s.mp3';
+  audio2.preload = 'auto';
+  wrap.appendChild(audio2);
+
+  let readySeen = false;
+  const t0 = performance.now();
+  const api3 = await AT.load(DEMO_FILE, c3, { externalMedia: audio2, soundFontUrl: null, scrollElement: c3 });
+  window.__at = api3;
+  const loadMs = Math.round(performance.now() - t0);
+  api3.on('ready', () => { readySeen = true; });
+
+  check('C1 external-mode load resolves', !!c3.querySelector('svg'), `${loadMs}ms mode=${api3.mode()}`);
+  check('C2 mode=external', api3.mode() === 'external');
+  readySeenInfo = readySeen;
+  // midiMap present (cursor math available without soundfont)
+  check('C3 midi tempo map available without soundfont', api3._debug().hasMidiMap,
+    JSON.stringify(api3._debug()));
+
+  // wait for audio metadata
+  const meta = await waitFor(() => audio2.readyState >= 1, 15000);
+  check('C4 audio metadata loaded', !!meta, `readyState=${audio2.readyState} dur=${audio2.duration}`);
+
+  // media -> alphaTab: position the audio, cursor must follow
+  audio2.currentTime = 5.0;
+  const got5 = await waitFor(() => Math.abs(api3.positionSeconds() - 5.0) < 1.0, 6000);
+  const t5audio = api3.tickPosition();
+  check('C5 audio.currentTime=5 → cursor follows', !!got5,
+    `pos=${api3.positionSeconds().toFixed(2)}s tick=${t5audio}`);
+
+  // alphaTab -> media + consistency: seekMs(8000) must put the cursor exactly
+  // where the audio-driven flow would put it for audio time 8.0s
+  api3.seekMs(8000);
+  await sleep(500);
+  const t8seek = api3.tickPosition();
+  audio2.currentTime = 8.0;
+  const got8 = await waitFor(() => Math.abs(api3.positionSeconds() - 8.0) < 1.0, 6000);
+  const t8audio = api3.tickPosition();
+  check('C6 seekMs(8000) == audio-driven cursor position', !!got8 && Math.abs(t8seek - t8audio) <= 480,
+    `seek tick=${t8seek} audio tick=${t8audio} pos=${api3.positionSeconds().toFixed(2)}s`);
+
+  // playback: audio plays → cursor advances (depends on autoplay policy)
+  let autoplayOk = false, playErr = null;
+  try {
+    const p = audio2.play();
+    if (p) await p;
+    autoplayOk = true;
+  } catch (e) { playErr = String(e && e.message || e); }
+  if (autoplayOk) {
+    const prePlay = audio2.currentTime;
+    await sleep(2500);
+    audio2.pause();
+    const posAfter = api3.positionSeconds();
+    check('C7 audio playback drives cursor', posAfter > prePlay + 1.0,
+      `prePlay=${prePlay.toFixed(2)}s pos after ~2.5s: ${posAfter.toFixed(2)}s`);
+  } else {
+    check('C7 audio playback drives cursor', false, `audio.play() rejected (${playErr}) — headless autoplay policy; seek-path (C5/C6) still proves wiring`, true);
+  }
+  audio2.pause();
+  api3.destroy();
+  audio2.remove();
+  c3.remove();
+
+  // absolute 1:1 external checks with alphaTex (NO embedded sync points)
+  const audioT = document.createElement('audio');
+  audioT.src = 'tabs-demo-assets/tone-30s.mp3'; audioT.preload = 'auto';
+  wrap.appendChild(audioT);
+  const cT = document.createElement('div');
+  cT.style.cssText = 'height:160px;overflow:auto';
+  wrap.appendChild(cT);
+  const apiT = await AT.loadTex(TEX_SHORT, cT, { externalMedia: audioT, soundFontUrl: null });
+  const metaT = await waitFor(() => audioT.readyState >= 1, 15000);
+  check('C9 tex-external: audio loads', !!metaT, `readyState=${audioT.readyState}`);
+  audioT.currentTime = 1.0;
+  const g10 = await waitFor(() => Math.abs(apiT.positionSeconds() - 1.0) < 0.4, 6000);
+  check('C10 audio→cursor 1:1 without sync points', !!g10,
+    `pos=${apiT.positionSeconds().toFixed(3)}s (want 1.000)`);
+  apiT.seekMs(1500);
+  const g11 = await waitFor(() => Math.abs(apiT.positionSeconds() - 1.5) < 0.4, 6000);
+  check('C11 seekMs→cursor 1:1 without sync points (tick≈5760)', !!g11,
+    `pos=${apiT.positionSeconds().toFixed(3)}s (want 1.500) tick=${apiT.tickPosition()} want≈${Math.round(1500 * 3.84)}`);
+  apiT.destroy(); audioT.remove(); cT.remove();
+}
+let readySeenInfo = null;
+
+async function testError() {
+  const c4 = document.createElement('div');
+  document.getElementById('viewport2wrap').appendChild(c4);
+  let errEvent = null;
+  let rejected = null;
+  try {
+    await AT.load('https://www.alphatab.net/files/does-not-exist-404.gp', c4);
+  } catch (e) {
+    rejected = e;
+  }
+  check('D1 bad file URL → load() rejects', !!rejected, rejected ? rejected.message : 'no rejection within 60s');
+  // (error event is delivered to api.on('error') subscribers; for a rejected load
+  //  the api instance is not returned — rejection itself is the contract here.)
+  c4.remove();
+}
+
+async function testMinimal() {
+  const c5 = document.createElement('div');
+  document.getElementById('viewport2wrap').appendChild(c5);
+  const t0 = performance.now();
+  const api5 = await AT.load(DEMO_FILE, c5, { minimal: true });
+  window.__at = api5;
+  const loadMs = Math.round(performance.now() - t0);
+  check('E1 minimal load resolves fast-ish + renders', !!c5.querySelector('svg'), `${loadMs}ms`);
+  const tracks = api5.tracks();
+  check('E2 minimal tracks() works', tracks.length > 0, `${tracks.length} tracks`);
+  const dbg = api5._debug();
+  check('E3 minimal: player disabled, score map built', dbg.mode === 'none' && !dbg.hasPlayer && dbg.hasScoreMap,
+    JSON.stringify(dbg));
+  const dur = api5.durationMs();
+  const rt = Math.abs(api5.msAtTick(api5.tickAtMs(dur * 0.5)) - dur * 0.5);
+  check('E4 minimal tickAtMs round-trip < 20ms', rt < 20, `worst=${rt.toFixed(2)}ms dur=${dur.toFixed(0)}`);
+  api5.destroy();
+  check('E5 destroy() clears container', c5.querySelectorAll('svg').length === 0, `svg=${c5.querySelectorAll('svg').length}`);
+  c5.remove();
+}
+
+async function runSelfTest() {
+  RESULTS.started = new Date().toISOString();
+  logline('info', `self-test start ${RESULTS.started} — file ${DEMO_FILE}`);
+  const phases = [
+    ['A main load + synth', testMainLoad],
+    ['B alphaTex + finished', testTexAndFinished],
+    ['C external media', testExternalMedia],
+    ['D error handling', testError],
+    ['E minimal + destroy', testMinimal],
+  ];
+  for (const [label, fn] of phases) {
+    try {
+      await fn();
+    } catch (e) {
+      check(`${label} (phase crashed)`, false, String(e && e.stack || e));
+    }
+  }
+  const fails = RESULTS.results.filter(r => !r.ok && !r.warn);
+  const warns = RESULTS.results.filter(r => !r.ok && r.warn);
+  RESULTS.done = true;
+  RESULTS.passed = RESULTS.results.filter(r => r.ok).length;
+  RESULTS.failed = fails.length;
+  RESULTS.warnings = warns.length;
+  RESULTS.windowErrors = window.__AT_DEMO_ERRORS.slice();
+  RESULTS.readyInExternalMode = readySeenInfo;
+  $('testSummary').textContent = `${RESULTS.passed} passed, ${RESULTS.failed} failed, ${RESULTS.warnings} warnings`;
+  logline(RESULTS.failed ? 'fail' : 'ok', `self-test done: ${RESULTS.passed} passed, ${RESULTS.failed} FAILED, ${RESULTS.warnings} warnings` +
+    (RESULTS.windowErrors.length ? ` — window errors: ${RESULTS.windowErrors.join(' | ')}` : ' — no window errors'));
+}
+
+$('btnTest').onclick = () => runSelfTest().catch(e => logline('fail', 'test runner crashed: ' + e));
+if (location.search.includes('autotest')) {
+  runSelfTest().catch(e => logline('fail', 'test runner crashed: ' + e));
+}
+</script>
+
+<div id="viewport2wrap" style="margin-top:10px"></div>
+</body>
+</html>

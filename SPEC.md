@@ -21,11 +21,16 @@ All JSON unless noted. Errors: `{"error": "..."}` with 4xx/5xx.
 
 - `GET  /api/state` → full state.json `{songs:[...], setlists:[...]}`
 - `PUT  /api/state` → replace whole state.json (body = same shape), returns state.
-- `POST /api/songsterr/search?q=` → `[{songId, title, artist, thumb}]` (search field `q`)
+- `GET  /api/songsterr/search?q=` → `[{songId, title, artist, thumb}]` (GET and POST both accepted; `q` is the search field)
 - `GET  /api/songsterr/meta/{songId}` → `{songId, title, artist, tracks:[{trackId, name, instrument, tuning:[...]}]}` (tuning = note names like "E4","B3","G3","D3","A2","E2", may be missing)
-- `POST /api/tab/fetch` body `{songId, trackId?}` → downloads original Guitar Pro source
-  (Songsterr `/api/revision/{revId}` → `source` field; revId from `/api/meta/{songId}`),
-  saves to `data/tabs/s{songId}.gp5`, returns `{tabFile:"tabs/s{songId}.gp5", revisionId}`
+- `POST /api/tab/fetch` body `{songId, trackId?}` → downloads tab source for the song,
+  saves to `data/tabs/`, returns `{tabFile, revisionId, kind?}`.
+  Primary path: original Guitar Pro source via Songsterr `/api/revision/{revId}` (`source`
+  field) → `tabs/s{songId}.gp5`. Fallback (many revisions have no GP source): fetch
+  Songsterr's per-track notation JSON from CDN `dqsljvtekg760.cloudfront.net/{songId}/
+  {revisionId}/{image}/{trackId}.json` and convert to alphaTex → `tabs/s{songId}.tex`,
+  response carries `kind:"alphaTex"`. `trackId` = track list index (Songsterr tracks
+  carry no id field; the index is the identifier).
 - `POST /api/songsterr/video-points/{songId}/{revId}` → passthrough of Songsterr timing list
 - `POST /api/media/songsterr-tab/{songId}` → downloads tab file if not present, returns same
   shape as tab/fetch (idempotent cache)
