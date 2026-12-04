@@ -338,6 +338,14 @@ async function beginPlayback(song, settings) {
       S.audio.load();
     });
     S.audio.currentTime = 0;
+    // hand the cursor to alphaTab's external-media wiring; offset included
+    try { S.atApi?.setExternalOffsetMs?.(S.offsetMs); } catch {}
+    S.audio.play().catch(e => toast('Playback blocked: ' + e.message, true));
+    S.phase = 'playing';
+  } else {
+    // synth fallback: alphaTab plays the tab itself
+    try { S.atApi?.play(); } catch (e) { toast('Synth playback failed: ' + e.message, true); }
+    S.phase = 'playing';
   }
   // metronome during song
   stopSongMetronome();
@@ -346,14 +354,6 @@ async function beginPlayback(song, settings) {
     S.songMetronome = new Metronome(bpm);
     S.songMetronome.onTick(() => {});
     S.songMetronome.start({ bars: 0, loop: true }).catch(() => {});
-  }
-  if (song.audioFile && S.audio.duration && isFinite(S.audio.duration)) {
-    S.audio.play().catch(e => toast('Playback blocked: ' + e.message, true));
-    S.phase = 'playing';
-  } else {
-    // synth fallback
-    try { S.atApi?.play(); } catch (e) { toast('Synth playback failed: ' + e.message, true); }
-    S.phase = 'playing';
   }
   updateNowPanel();
 }
@@ -381,21 +381,12 @@ function tickLoop() {
   const step = () => {
     if (document.getElementById('tab-container')) {
       drawProgress();
-      syncCursor();
       checkAbLoop();
     }
     S.raf = requestAnimationFrame(step);
   };
   cancelAnimationFrame(S.raf);
   S.raf = requestAnimationFrame(step);
-}
-
-function syncCursor() {
-  if (!S.atApi || S.phase !== 'playing') return;
-  if (S.audio && S.audio.duration && !S.audio.paused) {
-    const tabMs = S.audio.currentTime * 1000 + S.offsetMs;
-    try { S.atApi.seekMs?.(tabMs); } catch {}
-  }
 }
 
 function drawProgress() {
@@ -444,6 +435,7 @@ function togglePause() {
 function nudgeOffset(d) {
   S.offsetMs += d;
   refreshToggles();
+  try { S.atApi?.setExternalOffsetMs?.(S.offsetMs); } catch {}
   if (S.curSong && S.offsetMs !== S.curSong.audioOffsetMs) {
     S.curSong.audioOffsetMs = S.offsetMs;
     store.save(); // persist calibration
@@ -470,8 +462,10 @@ function nextSong(fromEnded = false) {
 
 function stopPlayback() {
   if (S.audio) { S.audio.pause(); S.audio.currentTime = 0; }
-  try { S.atApi?.stop?.(); } catch {}
-  try { S.atApi?.pause?.(); } catch {}
+  // synth mode: stop() resets the cursor asynchronously in alphaTab — never
+  // seek right after it; external mode: pause is enough (audio owns the clock)
+  if (!S.audio || !S.audio.duration) { try { S.atApi?.stop?.(); } catch {} }
+  else { try { S.atApi?.pause?.(); } catch {} }
   stopSongMetronome();
   S.phase = 'idle';
   document.getElementById('tr-play').textContent = '▶ Start';
@@ -580,10 +574,15 @@ async function loadTabFor(song) {
     const holder = document.createElement('div');
     box.appendChild(holder);
     if (S.atApi) { try { S.atApi.destroy?.(); } catch {} S.atApi = null; }
+    const hasAudio = !!song.audioFile;
+    if (hasAudio) ensureAudio(song);           // element must exist before load
+    const opts = hasAudio
+      ? { externalMedia: S.audio, externalOffsetMs: S.offsetMs }  // native audio-driven cursor
+      : { minimal: true };                                         // synth fallback drives itself
     if (song.tabOverrideTex) {
-      S.atApi = await AT.loadTex(song.tabOverrideTex, holder, { minimal: true });
+      S.atApi = await AT.loadTex(song.tabOverrideTex, holder, opts);
     } else {
-      S.atApi = await AT.load(API.mediaUrl(song.tabFile), holder, { minimal: true });
+      S.atApi = await AT.load(API.mediaUrl(song.tabFile), holder, opts);
     }
     await new Promise((res, rej) => {
       const t = setTimeout(() => rej(new Error('tab render timed out')), 30000);

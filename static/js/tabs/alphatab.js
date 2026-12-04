@@ -315,7 +315,7 @@ function tempoMapFromScore(score) {
  *        (50ms cadence while playing + immediate on timeupdate/seeked)
  * Returns an unwire() function.
  */
-function wireExternalMedia(at, media) {
+function wireExternalMedia(at, media, state) {
   const output = at.player && at.player.output;
   if (!output || typeof output.updatePosition !== 'function') {
     throw new Error(
@@ -323,6 +323,10 @@ function wireExternalMedia(at, media) {
       '(alphaTab PlayerMode.EnabledExternalMedia). Recreate via AT.load(..., {externalMedia: el}).'
     );
   }
+  // Score-time = media-time + offsetMs (Backline per-song audio<->tab sync
+  // calibration). The offset lives on `state` so api.setExternalOffsetMs can
+  // change it live; every mapping below must go through it.
+  const off = () => state.mediaOffsetMs || 0;
 
   const handler = {
     get backingTrackDuration() {
@@ -334,8 +338,9 @@ function wireExternalMedia(at, media) {
     get masterVolume() { return media.volume; },
     set masterVolume(v) { media.volume = v; },
     seekTo(time) {
-      // alphaTab gives ms; media elements work in seconds
-      media.currentTime = (time * (media.playbackRate || 1)) / 1000;
+      // alphaTab gives score-time ms; media elements work in seconds and live
+      // on the un-shifted audio timeline
+      media.currentTime = (time - off()) * (media.playbackRate || 1) / 1000;
     },
     play() { const p = media.play(); if (p && p.catch) p.catch(() => {}); },
     pause() { media.pause(); },
@@ -344,8 +349,9 @@ function wireExternalMedia(at, media) {
 
   let timer = 0;
   const update = () => {
-    output.updatePosition((media.currentTime / (media.playbackRate || 1)) * 1000);
+    output.updatePosition((media.currentTime / (media.playbackRate || 1)) * 1000 + off());
   };
+  state.mediaRefresh = update;
   const onPlay = () => {
     window.clearInterval(timer);
     at.play();          // alphaTab cursor follows the media clock
@@ -454,6 +460,8 @@ async function init(source, container, opts = {}) {
     visible: [],           // rendered Track models
     subs: [],              // alphaTab event subscriptions
     mediaUnwire: null,
+    mediaOffsetMs: opts.externalOffsetMs || 0,
+    mediaRefresh: null,
     destroyed: false,
     mode: minimal ? 'none' : (externalMedia ? 'external' : 'synth'),
   };
@@ -731,8 +739,16 @@ async function init(source, container, opts = {}) {
     /* ---- external media ---- */
     setExternalMedia(el) {
       if (state.mediaUnwire) state.mediaUnwire();
-      state.mediaUnwire = wireExternalMedia(at, el);
+      state.mediaUnwire = wireExternalMedia(at, el, state);
     },
+
+    /** Per-song audio<->tab calibration (ms). Live: next position update moves
+     *  the cursor by the delta without touching the media element. */
+    setExternalOffsetMs(ms) {
+      state.mediaOffsetMs = Math.round(ms) || 0;
+      if (state.mediaRefresh) state.mediaRefresh();
+    },
+    getExternalOffsetMs() { return state.mediaOffsetMs || 0; },
 
     /* ---- cleanup ---- */
     destroy() {

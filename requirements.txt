@@ -1,8 +1,10 @@
-# spotdl 4.6.0 requires fastapi>=0.162 — and ALL fastapi versions in that range
-# ship a native-telemetry middleware that crashes at request time with
-# opentelemetry-api 1.46 (TypeError: get_logger() takes 1 positional argument).
-# Keep fastapi at the newest working release and hold opentelemetry-api below
-# 1.46 until upstream fixes the signature mismatch.
+# spotdl 4.6.0 allows fastapi<1; ALL fastapi >=0.162 ship a native-telemetry
+# middleware that crashes at request time with opentelemetry-api 1.46
+# (TypeError: get_logger() takes 1 positional argument). Keep fastapi at the
+# newest working release and hold opentelemetry-api below 1.46 until upstream
+# fixes the signature mismatch. NOTE: a fresh venv resolves this fine — the
+# ResolutionImpossible seen in Dec 2026 was a corrupted shared venv, not these
+# pins. Never let two installs run into one venv concurrently.
 spotdl==4.6.0
 fastapi==0.165.1
 opentelemetry-api<1.46
