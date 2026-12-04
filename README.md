@@ -1,9 +1,20 @@
-# 🎸 Backline — setlist practice for guitarists
+# Backline — guitar setlist practice app
 
-Backline runs your setlist like a real show, minus the bus: build a setlist from
-your library, and Backline plays every song back-to-back — pausing between songs,
-opening a **tuner** whenever the tuning changes, giving you a metronome **count-in**,
-and keeping the **tab synced** to the recording while you play along.
+Desktop app (Electron shell) + local server: build a setlist of songs, download
+their audio (Spotify link → spotdl), get synced guitar tabs (Songsterr / own .gp
+files / alphaTex editor), then run the setlist back-to-back with tuning breaks,
+count-ins, metronome, looping, and a notes mode.
+
+## Running it
+
+```bash
+./backline.sh        # desktop app: native window, spawns the server itself
+```
+
+First run installs the Electron runtime and creates the Python venv. The app
+menu can also be used: Backline is registered under `~/.local/share/applications/backline.desktop`.
+
+Web-only alternative (no window): `./run.sh` → http://localhost:8642.
 
 ## Highlights
 
@@ -35,21 +46,22 @@ and keeping the **tab synced** to the recording while you play along.
 Keyboard: `space` play/pause · `L` loop song · `A`/`B` loop section · `N` note ·
 `←`/`→` nudge sync · `S` next song.
 
-## Running it
+## Web-only mode
 
 ```bash
-./run.sh
+./run.sh             # server only → http://localhost:8642
 ```
 
-Then open http://localhost:8642. First run creates a Python venv and installs
-dependencies (fastapi, uvicorn, spotdl). `ffmpeg` must be on your PATH for audio
-downloads (any recent Linux distro has it).
+First run creates a Python venv and installs dependencies (fastapi, uvicorn,
+spotdl). `ffmpeg` must be on your PATH for audio downloads (any recent Linux
+distro has it).
 
 ## How it works
 
 ```
 server.py            FastAPI backend: Songsterr proxy + spotdl + library state + media files
-static/              the SPA (plain HTML/JS, alphaTab from CDN — no build step)
+static/              the SPA (plain HTML/JS, alphaTab vendored locally — no build step)
+electron/            desktop shell: spawns the server, native window, mic permissions
 data/                your music: audio/, tabs/, state.json  (gitignored — it's yours)
 ```
 

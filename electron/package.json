@@ -1,0 +1,17 @@
+{
+  "name": "backline-desktop",
+  "productName": "Backline",
+  "version": "1.0.0",
+  "description": "Guitar setlist practice: run the whole show back-to-back with tuning breaks, count-ins and synced tabs",
+  "main": "main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron ."
+  },
+  "devDependencies": {
+    "electron": "^33.4.11"
+  },
+  "allowScripts": {
+    "electron@33.4.11": true
+  }
+}

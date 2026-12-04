@@ -464,6 +464,7 @@ def track_jsons_to_alphatex(meta: Optional[dict], track_jsons: Iterable[Any]) ->
             for measure_index, measure, voice in run:
                 tags: list[str] = []
                 if first_track and vi == 0:
+                    sig = measure.get("signature")
                     if sig and len(sig) == 2 and tuple(sig) != sig_state:
                         tags.append(f"\\ts ({int(sig[0])} {int(sig[1])})")
                         sig_state = tuple(sig)
@@ -488,10 +489,20 @@ def track_jsons_to_alphatex(meta: Optional[dict], track_jsons: Iterable[Any]) ->
                     if isinstance(marker, dict) and marker.get("text"):
                         tags.append(f"\\section {_tex_str(str(marker['text']))}")
 
+                beats = [b for b in (voice.get("beats") or []) if isinstance(b, dict)]
+                # Strings that have a note in a later beat of this voice —
+                # a hammer/pull origin ({h}) needs one to slur onto.
+                strings_with_later: set = set()
+                strings_with_later_by_beat: list[set] = []
+                for b in reversed(beats):
+                    strings_with_later_by_beat.append(set(strings_with_later))
+                    for n in (b.get("notes") or []):
+                        if isinstance(n, dict) and not n.get("rest"):
+                            strings_with_later.add(int(n.get("string") or 1))
+                strings_with_later_by_beat.reverse()
                 tokens = [
-                    _beat_token(b, percussion, beat_state)
-                    for b in (voice.get("beats") or [])
-                    if isinstance(b, dict)
+                    _beat_token(b, percussion, beat_state, strings_with_later_by_beat[i])
+                    for i, b in enumerate(beats)
                 ]
                 if not tokens:  # empty voice run slot: whole rest keeps the bar
                     tokens = [":1 r"]

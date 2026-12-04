@@ -16,6 +16,10 @@ looping, and a notes mode.
   anywhere — the app always plays the full recording; tabs are guidance only.
 - `static/js/audio/metronome.js`, `static/js/audio/tuner.js` — audio modules (see below).
 - `static/css/style.css` — single stylesheet, dark theme, owner: parent agent.
+- `electron/main.js` — desktop shell: spawns `run.sh` (or reuses a healthy
+  server on :8642), waits for `/api/health`, opens a native window on native
+  Wayland when available, grants mic permission (tuner) and allows autoplay.
+  Owns `electron/` (owner: parent agent).
 - `data/` — runtime data (audio/, tabs/, state.json). NOT committed.
 
 ## Server API contract (backend agent)

@@ -66,6 +66,9 @@ export const AT_CDN_URL =
   `https://cdn.jsdelivr.net/npm/@coderline/alphatab@${AT_VERSION}/dist/alphaTab.min.js`;
 export const SOUND_FONT_URL =
   `https://cdn.jsdelivr.net/npm/@coderline/alphatab@${AT_VERSION}/dist/soundfont/sonivox.sf2`;
+// Vendored copy served next to the app (works fully offline — the desktop
+// bundle and machines without internet). Falls back to the CDN if missing.
+export const AT_VENDOR_URL = '/vendor/alphatab.min.js';
 
 /* ------------------------------------------------------------------ */
 /* Script loading                                                     */
@@ -73,24 +76,34 @@ export const SOUND_FONT_URL =
 
 let _scriptPromise = null;
 
+function loadScript(src) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src;
+    s.async = true;
+    s.onload = () => {
+      if (window.alphaTab) resolve(window.alphaTab);
+      else reject(new Error('alphaTab script loaded but window.alphaTab is missing'));
+    };
+    s.onerror = () => {
+      s.remove();
+      reject(new Error('Failed to load alphaTab from ' + src));
+    };
+    document.head.appendChild(s);
+  });
+}
+
 function ensureAlphaTab() {
   if (typeof window !== 'undefined' && window.alphaTab) {
     return Promise.resolve(window.alphaTab);
   }
   if (!_scriptPromise) {
-    _scriptPromise = new Promise((resolve, reject) => {
-      const s = document.createElement('script');
-      s.src = AT_CDN_URL;
-      s.async = true;
-      s.onload = () => {
-        if (window.alphaTab) resolve(window.alphaTab);
-        else reject(new Error('alphaTab script loaded but window.alphaTab is missing'));
-      };
-      s.onerror = () => {
+    _scriptPromise = loadScript(AT_VENDOR_URL).catch((localErr) => {
+      // vendored copy missing (e.g. bare static checkout) — try the CDN
+      return loadScript(AT_CDN_URL).catch(() => {
         _scriptPromise = null;
-        reject(new Error('Failed to load alphaTab from ' + AT_CDN_URL));
-      };
-      document.head.appendChild(s);
+        throw localErr;
+      });
     });
   }
   return _scriptPromise;
