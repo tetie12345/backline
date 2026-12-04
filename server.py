@@ -703,6 +703,21 @@ def _newest_audio_file(before: set[str], started: float) -> Optional[Path]:
     return fallback[-1] if fallback else None
 
 
+def _spotdl_cmd(query: str) -> list[str]:
+    """spotdl invocation. Python buffers stdout in 8KB blocks when piped, which
+    swallows all progress output until exit — run its python entry script with
+    -u (unbuffered) when the bin is a python script; other bins (tests) run as-is."""
+    bin_path = _spotdl_bin()
+    try:
+        first = open(bin_path, "r", errors="replace").readline()
+    except OSError:
+        first = ""
+    if "python" in first:  # python console-script shim → force line buffering
+        return [sys.executable, "-u", bin_path, "download", query,
+                "--output", str(AUDIO_DIR), "--threads", "1"]
+    return [bin_path, "download", query, "--output", str(AUDIO_DIR), "--threads", "1"]
+
+
 def _run_spotdl_job(job: dict[str, Any]) -> None:
     with _JOB_SLOTS:
         if job["status"] == "error":  # cancelled while queued
@@ -711,38 +726,57 @@ def _run_spotdl_job(job: dict[str, Any]) -> None:
         job["message"] = "Starting downloader…"
         before = {p.name for p in AUDIO_DIR.iterdir()}
         started = time.time()
-        cmd = [_spotdl_bin(), "download", job["query"], "--output", str(AUDIO_DIR), "--threads", "1"]
+        cmd = _spotdl_cmd(job["query"])
         try:
-            proc = subprocess.Popen(
-                cmd, cwd=str(BASE_DIR), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, errors="replace", bufsize=1,
-            )
-            assert proc.stdout is not None
+            # spotdl/yt-dlp only stream their progress bars when stdout is a
+            # terminal — a pipe gets nothing until the process exits. Give them
+            # a pty and read from the master side.
+            import pty as _pty
+            master_fd, slave_fd = _pty.openpty()
+            try:
+                proc = subprocess.Popen(
+                    cmd, cwd=str(BASE_DIR), stdin=subprocess.DEVNULL,
+                    stdout=slave_fd, stderr=slave_fd,
+                    close_fds=True,
+                )
+            finally:
+                os.close(slave_fd)
+            ansi = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
             carry = ""
-            while True:
-                chunk = proc.stdout.read(256)
-                if not chunk:
-                    break
-                carry += chunk
-                # tqdm updates in place with \r; treat \r and \n as line ends
-                lines = re.split(r"[\r\n]", carry)
-                carry = lines[-1]
-                for line in lines[:-1]:
-                    line = line.strip()
-                    if not line:
-                        continue
-                    m = _PROGRESS_RE.search(line)
-                    if m:
-                        pct = min(99, max(0, int(m.group(1))))
-                        job["progress"] = max(job["progress"], pct)
+            timed_out = False
+            try:
+                while True:
+                    try:
+                        chunk = os.read(master_fd, 4096)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    carry += ansi.sub("", chunk.decode("utf-8", errors="replace"))
+                    lines = re.split(r"[\r\n]", carry)
+                    carry = lines[-1]
+                    for line in lines[:-1]:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        m = _PROGRESS_RE.search(line)
+                        if m:
+                            pct = min(99, max(0, int(m.group(1))))
+                            job["progress"] = max(job["progress"], pct)
                         low = line.lower()
-                        if "download" in low or "searching" in low:
+                        if "download" in low or "searching" in low or "processing" in low:
                             job["message"] = line[:120]
-                        elif not str(job["message"]).startswith(("Downloading", "Converting", "Found")):
-                            job["message"] = line[:120]
-                if time.time() - started > SPOTDL_TIMEOUT:
-                    proc.kill()
-                    raise TimeoutError("spotdl timed out")
+                    if time.time() - started > SPOTDL_TIMEOUT:
+                        proc.kill()
+                        timed_out = True
+                        break
+            finally:
+                try:
+                    os.close(master_fd)
+                except OSError:
+                    pass
+            if timed_out:
+                raise TimeoutError("spotdl timed out")
             code = proc.wait(timeout=30)
             if code != 0:
                 raise RuntimeError("spotdl failed (exit %s)" % code)

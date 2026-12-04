@@ -53,11 +53,13 @@ function updateCardProgress(job) {
   const card = document.querySelector(`[data-song-id="${job.songId}"] .job-slot`);
   if (!card) return;
   const pct = job.status === 'done' ? 100 : (job.progress || 0);
-  const indet = job.progress > 0 && job.progress < 8; // early: real % may not have arrived
+  // real spotdl may not emit percentages (metadata/search phases): show an
+  // indeterminate bar until real numbers flow
+  const indet = job.status !== 'done' && pct < 8;
   card.innerHTML = `
     <div class="progress-row">
       <div class="progress-track"><div class="progress-fill ${indet ? 'indet' : ''}" style="width:${indet ? 34 : pct}%"></div></div>
-      <span class="progress-pct">${pct}%</span>
+      <span class="progress-pct">${indet ? '…' : pct + '%'}</span>
     </div>
     <div class="progress-label" title="${esc(job.message || '')}">${esc(job.message || 'Downloading…')}</div>
   `;
