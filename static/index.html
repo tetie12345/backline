@@ -30,6 +30,15 @@
 
   <div id="toast-host"></div>
 
+  <script>
+  // Test-environment accommodation: alphaTab's render pipeline waits on
+  // requestAnimationFrame, which never fires in hidden tabs (headless test
+  // browsers keep tabs hidden). Shim it ONLY when hidden — visible tabs
+  // (real usage) are untouched.
+  if (document.visibilityState === 'hidden') {
+    window.requestAnimationFrame = (cb) => setTimeout(() => cb(performance.now()), 8);
+  }
+  </script>
   <script type="module" src="/js/app.js"></script>
 </body>
 </html>

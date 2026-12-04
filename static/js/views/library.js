@@ -1,7 +1,7 @@
 // Library view + add-song wizard.
 import { API, api, store, toast, fmtTime, tuningName, sameTuning } from '../api.js';
 import { openModal, closeModal, navigate } from '../app.js';
-import { AT } from '../tabs/alphatab.js';
+import { AT } from '../tabs/alphatab.js'; // tab editor preview only (render, no sound)
 
 export function renderLibrary(host) {
   host.innerHTML = `
@@ -154,9 +154,9 @@ function openAddWizard() {
     const ordered = [...guitar, ...others];
     body().innerHTML = `
       <div style="color:var(--dim);margin-bottom:8px">Tab loaded: <strong style="color:var(--text)">${esc(title)}</strong>.
-      Pick the guitar part you want to play — use <strong>Preview</strong> to hear each part (a few seconds of synth playback), then choose one.</div>
+      Pick the guitar part you want on screen while practicing — the list shows each part's name and tuning
+      (use Songsterr itself to audition parts; Backline keeps the tab as a synced guide).</div>
       <div id="wiz-track-list"></div>
-      <div id="wiz-preview-box" style="margin-top:10px"></div>
       <div style="display:flex;gap:8px;margin-top:14px;justify-content:space-between">
         <button class="btn ghost" id="wiz-back">← Back</button>
         <button class="btn primary" id="wiz-next" disabled>Next: audio →</button>
@@ -169,60 +169,26 @@ function openAddWizard() {
       row.innerHTML = `
         <span class="t-name">${esc(t.name)} <span class="badge">${esc(t.instrument || 'track')}</span></span>
         <span class="t-tuning">${t.tuning?.length ? tuningName(t.tuning) : ''}</span>
-        ${!hit.upload ? '<button class="btn small preview-btn" data-i="' + t.trackId + '">▶ Preview</button>' : ''}
         <button class="btn small primary pick-btn" data-i="${t.trackId}">Pick</button>
       `;
       list.appendChild(row);
-    }
-    if (!hit.upload) {
-      list.querySelectorAll('.preview-btn').forEach(b => b.addEventListener('click', () => previewTrack(+b.dataset.i, b)));
     }
     list.querySelectorAll('.pick-btn').forEach(b => b.addEventListener('click', () => {
       list.querySelectorAll('.track-row').forEach(r => r.classList.remove('selected'));
       b.closest('.track-row').classList.add('selected');
       wiz.pickedTrack = tracks.find(t => t.trackId === +b.dataset.i);
-      stopPreview();
       document.getElementById('wiz-next').disabled = false;
     }));
     document.getElementById('wiz-back').addEventListener('click', () => wizardSearch());
     document.getElementById('wiz-next').addEventListener('click', wizardAudio);
   }
 
-  // ---- preview via alphaTab synth ----
-  async function previewTrack(trackId, btn) {
-    try {
-      btn.textContent = '… loading';
-      if (!wiz.atApi) {
-        const box = document.getElementById('wiz-preview-box');
-        box.innerHTML = '<div class="at-loading">Loading tab engine…</div>';
-        const holder = document.createElement('div');
-        box.innerHTML = ''; box.appendChild(holder);
-        wiz.atApi = await AT.load(API.mediaUrl(wiz.tabFile), holder, { minimal: true });
-        await new Promise(r => wiz.atApi.on('loaded', r));
-      }
-      wiz.atApi.showOnlyTrack(trackId);
-      wiz.atApi.play();
-      listAllButtons().forEach(b => { b.textContent = '▶ Preview'; b.disabled = true; });
-      btn.textContent = '◼ playing';
-      wiz.previewTimer = setTimeout(() => stopPreview(btn), 12000);
-      btn.disabled = false;
-    } catch (e) { toast('Preview failed: ' + e.message, true); btn.textContent = '▶ Preview'; }
-  }
-  function listAllButtons() { return [...document.querySelectorAll('#wiz-track-list .preview-btn')]; }
-  function stopPreview(btn) {
-    clearTimeout(wiz.previewTimer);
-    try { wiz.atApi?.pause(); } catch {}
-    listAllButtons().forEach(b => { b.textContent = '▶ Preview'; b.disabled = false; });
-    if (btn) btn.textContent = '▶ Preview';
-  }
-
   // ---- step 3: audio ----
   function wizardAudio() {
     pill(3);
-    stopPreview();
     const t = wiz.pickedTrack;
     body().innerHTML = `
-      <div style="color:var(--dim);margin-bottom:10px">Last step — get the song audio.
+      <div style="color:var(--dim);margin-bottom:10px">Last step — Backline practices with the real recording, so it needs the song audio.
       A downloaded copy plays offline with zero stutter.</div>
       <div class="section-h">Download from Spotify</div>
       <div style="display:flex;gap:8px">
@@ -238,7 +204,7 @@ function openAddWizard() {
       </div>
       <div style="display:flex;gap:8px;margin-top:16px;justify-content:space-between">
         <button class="btn ghost" id="wiz-back">← Back</button>
-        <button class="btn ghost" id="wiz-skip">Skip audio (use tab synth) →</button>
+        <button class="btn ghost" id="wiz-skip" title="song is saved but will be skipped until it has audio">Add without audio (add later) →</button>
       </div>
     `;
     const finish = (audioInfo) => saveSong(audioInfo);

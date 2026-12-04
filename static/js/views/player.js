@@ -23,7 +23,7 @@ const S = {  // player state (module-level, survives re-navigation within a sess
   curSong: null,
 };
 
-export function renderPlayer(host, setlistId) {
+export function renderPlayer(host, setlistId, opts = {}) {
   S.setlistId = setlistId || null;
   if (setlistId) {
     const sl = store.setlist(setlistId);
@@ -89,6 +89,9 @@ export function renderPlayer(host, setlistId) {
   }
   updateNowPanel();
   tickLoop();
+  if (opts.autoStart && queueSongs().length) {
+    startSong(S.mode === 'setlist' ? S.songIdx : 0);
+  }
 }
 
 // ---------------------------------------------------------------- sidebar
@@ -329,24 +332,28 @@ async function beginPlayback(song, settings) {
   document.getElementById('now-title').textContent = song.title;
   document.getElementById('now-artist').textContent = song.artist || '';
   document.getElementById('tr-play').textContent = '▶ Playing';
-  if (song.audioFile) {
-    ensureAudio(song);
-    S.audio.src = API.mediaUrl(song.audioFile);
-    await new Promise(r => {
-      S.audio.addEventListener('loadedmetadata', r, { once: true });
-      S.audio.addEventListener('error', () => { toast('Audio failed to load — falling back to tab synth', true); r(); }, { once: true });
-      S.audio.load();
-    });
-    S.audio.currentTime = 0;
-    // hand the cursor to alphaTab's external-media wiring; offset included
-    try { S.atApi?.setExternalOffsetMs?.(S.offsetMs); } catch {}
-    S.audio.play().catch(e => toast('Playback blocked: ' + e.message, true));
-    S.phase = 'playing';
-  } else {
-    // synth fallback: alphaTab plays the tab itself
-    try { S.atApi?.play(); } catch (e) { toast('Synth playback failed: ' + e.message, true); }
-    S.phase = 'playing';
+  if (!song.audioFile) {
+    // No synth playback by design: Backline always plays the full recording
+    // (tabs are a synced visual guide). A song without audio can't be practiced
+    // here — warn and move on to the next one.
+    document.getElementById('tr-play').textContent = '▶ Start';
+    toast(`“${song.title}” has no audio — add it in the Library (Spotify link or file). Skipping.`, true);
+    S.phase = 'idle';
+    if (S.mode === 'setlist') setTimeout(() => nextSong(), 1800);
+    return;
   }
+  ensureAudio(song);
+  S.audio.src = API.mediaUrl(song.audioFile);
+  await new Promise(r => {
+    S.audio.addEventListener('loadedmetadata', r, { once: true });
+    S.audio.addEventListener('error', () => { toast('Audio failed to load — check the file in the Library', true); r(); }, { once: true });
+    S.audio.load();
+  });
+  S.audio.currentTime = 0;
+  // hand the cursor to alphaTab's external-media wiring; offset included
+  try { S.atApi?.setExternalOffsetMs?.(S.offsetMs); } catch {}
+  S.audio.play().catch(e => toast('Playback blocked: ' + e.message, true));
+  S.phase = 'playing';
   // metronome during song
   stopSongMetronome();
   if (settings.metronomeDuringSong) {
@@ -420,12 +427,9 @@ function seekTo(sec) {
 
 function togglePause() {
   if (S.phase === 'playing') {
-    if (S.audio && S.audio.duration && !S.audio.paused) S.audio.pause();
-    else S.atApi?.pause();
-    S.phase = 'paused';
+    if (S.audio && S.audio.duration && !S.audio.paused) { S.audio.pause(); S.phase = 'paused'; }
   } else if (S.phase === 'paused') {
     if (S.audio && S.audio.duration) S.audio.play();
-    else S.atApi?.play();
     S.phase = 'playing';
   } else if (S.curSong) {
     startSong(S.songIdx);
@@ -462,10 +466,7 @@ function nextSong(fromEnded = false) {
 
 function stopPlayback() {
   if (S.audio) { S.audio.pause(); S.audio.currentTime = 0; }
-  // synth mode: stop() resets the cursor asynchronously in alphaTab — never
-  // seek right after it; external mode: pause is enough (audio owns the clock)
-  if (!S.audio || !S.audio.duration) { try { S.atApi?.stop?.(); } catch {} }
-  else { try { S.atApi?.pause?.(); } catch {} }
+  try { S.atApi?.pause?.(); } catch {}
   stopSongMetronome();
   S.phase = 'idle';
   document.getElementById('tr-play').textContent = '▶ Start';
@@ -578,9 +579,12 @@ async function loadTabFor(song) {
     if (hasAudio) ensureAudio(song);           // element must exist before load
     const opts = hasAudio
       ? { externalMedia: S.audio, externalOffsetMs: S.offsetMs }  // native audio-driven cursor
-      : { minimal: true };                                         // synth fallback drives itself
-    if (song.tabOverrideTex) {
-      S.atApi = await AT.loadTex(song.tabOverrideTex, holder, opts);
+      : {};                                                        // synth fallback drives itself
+    const isTexFile = song.tabFile && song.tabFile.endsWith('.tex');
+    if (song.tabOverrideTex || isTexFile) {
+      let tex = song.tabOverrideTex;
+      if (!tex) tex = await (await fetch(API.mediaUrl(song.tabFile))).text();
+      S.atApi = await AT.loadTex(tex, holder, opts);
     } else {
       S.atApi = await AT.load(API.mediaUrl(song.tabFile), holder, opts);
     }
@@ -600,3 +604,7 @@ async function loadTabFor(song) {
 }
 
 function esc(s) { return (s || '').replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c])); }
+
+// debug/diagnostics handle (used by tests; harmless in production)
+window._backlinePlayer = S;
+window._backlinePlayerApi = { startSong, jumpToSong, nextSong, stopAll };

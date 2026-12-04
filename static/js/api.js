@@ -36,7 +36,14 @@ export const API = {
 export const store = {
   state: null,
   async load() { this.state = await API.getState(); return this.state; },
-  async save() { this.state = await API.putState(this.state); return this.state; },
+  // Keep local object identity on save: the server echoes the body back, and
+  // replacing state with the echo would orphan every held reference (player's
+  // S.curSong, open modals, etc.), silently dropping later mutations.
+  async save() {
+    const body = JSON.parse(JSON.stringify(this.state)); // serialize current truth
+    await API.putState(body);
+    return this.state;
+  },
   songs() { return this.state.songs; },
   setlists() { return this.state.setlists; },
   song(id) { return this.state.songs.find(s => s.id === id); },

@@ -39,9 +39,11 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+import songsterr_tex
+
 BASE_DIR = Path(__file__).resolve().parent
 STATIC_DIR = BASE_DIR / "static"
-DATA_DIR = BASE_DIR / "data"
+DATA_DIR = Path(os.environ.get("BACKLINE_DATA_DIR") or BASE_DIR / "data")
 AUDIO_DIR = DATA_DIR / "audio"
 TABS_DIR = DATA_DIR / "tabs"
 UPLOADS_DIR = DATA_DIR / "uploads"
@@ -52,6 +54,12 @@ for _d in (DATA_DIR, AUDIO_DIR, TABS_DIR, UPLOADS_DIR):
 
 # Overridable so the Songsterr client logic can be tested against a local mock.
 SONGSTERR_BASE = os.environ.get("SONGSTERR_BASE", "https://www.songsterr.com").rstrip("/")
+# Host serving Songsterr's own per-track notation JSON (one document per track:
+# {cdn}/{songId}/{revisionId}/{image}/{trackIndex}.json). Separate from
+# SONGSTERR_BASE so mocks can point the two hosts wherever they like.
+SONGSTERR_CDN = os.environ.get(
+    "SONGSTERR_CDN", "https://dqsljvtekg760.cloudfront.net"
+).rstrip("/")
 SONGSTERR_UA = os.environ.get(
     "SONGSTERR_UA",
     "Backline/0.1 (personal local practice app; non-commercial; not a scraper)",
@@ -260,6 +268,10 @@ def _fetch_meta(song_id: int) -> dict:
     rev_id = _extract_revision_id(meta)
     if rev_id is not None:
         out["revisionId"] = rev_id
+    # CDN path hash for the per-track notation JSON (used by the alphaTex
+    # fallback when a revision has no GP source); present on live meta.
+    if meta.get("image"):
+        out["image"] = meta["image"]
     return out
 
 
@@ -315,22 +327,53 @@ def _download_source(url: str, dest: Path) -> None:
 
 
 def _cached_tab(song_id: int) -> Optional[dict]:
-    gp = TABS_DIR / f"s{song_id}.gp5"
-    if not gp.is_file():
-        return None
-    rev: Optional[int] = None
-    sidecar = TABS_DIR / f"s{song_id}.rev.json"
-    if sidecar.is_file():
-        try:
-            rev = int(json.loads(sidecar.read_text()).get("revisionId"))
-        except (ValueError, TypeError, json.JSONDecodeError):
-            rev = None
-    out = {"tabFile": f"tabs/{gp.name}", "revisionId": rev}
-    return out
+    for ext in ("gp5", "atx"):
+        tab = TABS_DIR / f"s{song_id}.{ext}"
+        if tab.is_file():
+            rev: Optional[int] = None
+            sidecar = TABS_DIR / f"s{song_id}.rev.json"
+            if sidecar.is_file():
+                try:
+                    rev = int(json.loads(sidecar.read_text()).get("revisionId"))
+                except (ValueError, TypeError, json.JSONDecodeError):
+                    rev = None
+            out = {"tabFile": f"tabs/{tab.name}", "revisionId": rev}
+            if ext == "atx":
+                # Additive hint: the cache is Songsterr-notation alphaTex, not GP.
+                out["tabType"] = "alphatex"
+            return out
+    return None
+
+
+def _fetch_track_json(song_id: int, rev_id: int, image: str, index: int) -> dict:
+    """Fetch one per-track notation JSON document from Songsterr's CDN."""
+    url = f"{SONGSTERR_CDN}/{song_id}/{rev_id}/{image}/{index}.json"
+    r = _session.get(url, timeout=SONGSTERR_TIMEOUT)
+    if r.status_code != 200:
+        raise _songsterr_err(r, f"track {index} JSON for song {song_id} rev {rev_id}")
+    try:
+        data = r.json()
+    except ValueError:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Songsterr track {index} JSON for song {song_id} returned invalid JSON",
+        )
+    if not isinstance(data, dict):
+        raise HTTPException(
+            status_code=502,
+            detail=f"Songsterr track {index} JSON for song {song_id} returned unexpected shape",
+        )
+    return data
 
 
 def _ensure_songsterr_tab(song_id: int) -> dict:
-    """Download the song's Guitar Pro source into data/tabs/ if not cached."""
+    """Cache the song's tab into data/tabs/ if not already present.
+
+    Preferred: the original Guitar Pro source (Songsterr `/api/revision/{id}`
+    -> `source`). When the revision has no GP source, fall back to Songsterr's
+    own per-track notation JSON from its CDN and convert it to alphaTex
+    (`.atx`), which the frontend's alphaTab renderer reads natively.
+    """
     cached = _cached_tab(song_id)
     if cached:
         return cached
@@ -338,15 +381,39 @@ def _ensure_songsterr_tab(song_id: int) -> dict:
     rev_id = _resolve_revision_id(song_id, meta)
     rev = _fetch_revision(rev_id)
     source = _first(rev, "source", "sourceUrl", "url", "file")
-    if not source or not isinstance(source, str):
+    if source and isinstance(source, str):
+        dest = TABS_DIR / f"s{song_id}.gp5"
+        _download_source(source, dest)
+        (TABS_DIR / f"s{song_id}.rev.json").write_text(json.dumps({"revisionId": rev_id}))
+        return {"tabFile": f"tabs/{dest.name}", "revisionId": rev_id}
+
+    # --- no Guitar Pro source: Songsterr notation JSON -> alphaTex fallback ---
+    image = meta.get("image")
+    tracks_meta = meta.get("tracks") if isinstance(meta, dict) else None
+    if not image or not isinstance(tracks_meta, list) or not tracks_meta:
         raise HTTPException(
             status_code=502,
-            detail=f"Songsterr revision {rev_id} has no Guitar Pro source URL",
+            detail=f"Songsterr revision {rev_id} has no Guitar Pro source URL"
+            " and no notation data on its CDN",
         )
-    dest = TABS_DIR / f"s{song_id}.gp5"
-    _download_source(source, dest)
-    (TABS_DIR / f"s{song_id}.rev.json").write_text(json.dumps({"revisionId": rev_id}))
-    return {"tabFile": f"tabs/{dest.name}", "revisionId": rev_id}
+    track_jsons = [
+        _fetch_track_json(song_id, rev_id, str(image), i)
+        for i in range(len(tracks_meta))
+    ]
+    tex = songsterr_tex.track_jsons_to_alphatex(meta, track_jsons)
+    dest = TABS_DIR / f"s{song_id}.atx"
+    with _download_lock:
+        tmp = dest.with_suffix(dest.suffix + ".part")
+        tmp.write_text(tex)
+        os.replace(tmp, dest)
+    (TABS_DIR / f"s{song_id}.rev.json").write_text(
+        json.dumps({"revisionId": rev_id, "type": "alphatex"})
+    )
+    return {
+        "tabFile": f"tabs/{dest.name}",
+        "revisionId": rev_id,
+        "tabType": "alphatex",
+    }
 
 
 # ---------------------------------------------------------------------------

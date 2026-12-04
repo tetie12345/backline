@@ -47,7 +47,7 @@ function drawList() {
       </div>
       ${songs.length ? `<div style="color:var(--dim);font-size:.85rem;margin-top:8px">${songs.map((s, i) => `${i + 1}. ${esc(s.title)}`).join(' → ')}</div>` : ''}
     `;
-    card.querySelector('.play-btn').addEventListener('click', () => navigate('player', sl.id));
+    card.querySelector('.play-btn').addEventListener('click', async () => { await store.save(); navigate('player', sl.id, { autoStart: true }); });
     card.querySelector('.edit-btn').addEventListener('click', () => openEditor(sl.id));
     card.querySelector('.del-btn').addEventListener('click', async () => {
       if (!confirm(`Delete setlist “${sl.name}”?`)) return;

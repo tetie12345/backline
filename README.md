@@ -8,9 +8,11 @@ and keeping the **tab synced** to the recording while you play along.
 ## Highlights
 
 - **Library** — search Songsterr for tabs, pick the exact guitar part you want
-  (preview each part before choosing), then pull in the audio: download via a
-  Spotify link (spotdl) or upload your own file. Downloaded copies play offline,
-  instantly, with zero stutter.
+  on screen (each part listed with name and tuning), then pull in the audio:
+  download via a Spotify link (spotdl) or upload your own file. Downloaded
+  copies play offline, instantly, with zero stutter. Backline always plays the
+  full recording — the tab is a synced visual guide, never a synth replacement
+  (learn the part on Songsterr, rehearse the show here).
 - **Setlists** — order songs with drag & drop. Backline flags tuning changes
   between songs automatically. Per-setlist settings: pause length, count-in bars,
   metronome during the song, auto-start after tuning.
@@ -25,7 +27,8 @@ and keeping the **tab synced** to the recording while you play along.
   - **Loop**: loop the whole song, or set an **A/B section loop**
   - **Notes mode**: press `N` at any moment to pin a note to that timestamp;
     click any note to jump straight back
-  - No audio file? The tab plays with its built-in synth instead.
+  - Songs without audio are flagged in the Library and skipped during a run —
+    add the audio and they slot right back in.
 - **Tab editor** — every song's tab can be replaced by your own `.gp`/MusicXML
   file or edited as alphaTex source with a live preview.
 

@@ -11,6 +11,9 @@ looping, and a notes mode.
 - `static/index.html` + `static/js/app.js` — SPA shell + router, owner: parent agent.
 - `static/js/views/library.js`, `setlists.js`, `player.js` — owner: parent agent.
 - `static/js/tabs/alphatab.js` — alphaTab integration module (see contract below).
+  Usage in the app: external-media mode (audio drives the synced cursor) for the
+  player; minimal render-only mode for the tab editor preview. NO synth playback
+  anywhere — the app always plays the full recording; tabs are guidance only.
 - `static/js/audio/metronome.js`, `static/js/audio/tuner.js` — audio modules (see below).
 - `static/css/style.css` — single stylesheet, dark theme, owner: parent agent.
 - `data/` — runtime data (audio/, tabs/, state.json). NOT committed.
