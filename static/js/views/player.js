@@ -416,7 +416,7 @@ function showCountIn(song, settings) {
     let cancelled = false;
     document.getElementById('ci-skip').addEventListener('click', () => { cancelled = true; try { m.stop(); } catch {} resolve(); });
     ceremonyChrome();
-    const m = new Metronome(bpm, { sound: settings.metronomeSound, volume: settings.metronomeVolume });
+    const m = new Metronome(bpm, { sound: settings.metronomeSound || 'click', volume: settings.metronomeVolume ?? 0.9 });
     const beats = bars * 4;
     let heard = 0;
     m.onTick((i, total) => {
@@ -471,7 +471,7 @@ async function beginPlayback(song, settings) {
   stopSongMetronome();
   if (settings.metronomeDuringSong) {
     const bpm = song.tempoBpm || S.atApi?.tempoBpm?.() || 120;
-    S.songMetronome = new Metronome(bpm, { sound: settings.metronomeSound, volume: settings.metronomeVolume });
+    S.songMetronome = new Metronome(bpm, { sound: settings.metronomeSound || 'click', volume: settings.metronomeVolume ?? 0.9 });
     S.songMetronome.onTick((i, total, down) => pulseBeat(down));
     S.songMetronome.start({ bars: 0, loop: true }).catch(() => {});
   }
