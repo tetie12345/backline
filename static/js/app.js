@@ -3,6 +3,7 @@ import { store, toast, API } from './api.js';
 import { renderLibrary } from './views/library.js';
 import { renderSetlists } from './views/setlists.js';
 import { renderPlayer } from './views/player.js';
+import { openTuner } from './views/tuner-overlay.js';
 
 const views = { library: renderLibrary, setlists: renderSetlists, player: renderPlayer };
 let current = null;
@@ -37,6 +38,11 @@ function checkServer() {
 async function init() {
   document.querySelectorAll('.nav-btn').forEach(b =>
     b.addEventListener('click', () => navigate(b.dataset.view)));
+  document.getElementById('tuner-btn').addEventListener('click', () => {
+    // pre-select the current/queued song's tuning if there is one
+    const cur = window._backlinePlayer && window._backlinePlayer.curSong;
+    openTuner((cur && cur.tuning) || null);
+  });
   try {
     await store.load();
   } catch (e) {

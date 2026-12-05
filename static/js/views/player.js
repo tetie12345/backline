@@ -5,6 +5,7 @@ import { navigate } from '../app.js';
 import { AT } from '../tabs/alphatab.js';
 import { Metronome } from '../audio/metronome.js';
 import { Tuner } from '../audio/tuner.js';
+import { mountTuner } from '../audio/tuner-panel.js';
 
 const S = {  // player state (module-level, survives re-navigation within a session)
   setlistId: null,
@@ -288,16 +289,12 @@ function showTuner(song, settings) {
   return new Promise(resolve => {
     const c = document.getElementById('ceremony');
     const target = (song.tuning || []).slice(); // e.g. ["E2","A2","D3","G3","B3","E4"]
-    const display = [...target].reverse();       // low string on the left
-    const done = new Set();
-    const streak = new Map();                    // note -> consecutive in-tune frames
     c.innerHTML = `
       <div class="wait-title">Tuning change</div>
       <div class="wait-next">This song needs a different tuning than the one before.<br>
         Plug in or unmute, pick each string a few times — its box lights up when it's in tune.</div>
-      <div id="tuner-panel">
-        <div id="tuner-strings" style="display:flex;gap:10px"></div>
-        <div id="tuner-readout">listening…</div>
+      <div id="tuner-panel" style="display:flex;flex-direction:column;gap:14px;align-items:center;padding:18px;background:var(--panel);border:1px solid var(--line);border-radius:12px;min-width:420px">
+        <div id="tuner-mount" style="display:flex;flex-direction:column;gap:14px;min-width:380px"></div>
         <div style="display:flex;gap:8px;align-items:center">
           <button class="btn small" id="tuner-mark">All tuned ✓</button>
           <button class="btn small ghost" id="tuner-skip">Skip tuner →</button>
@@ -306,19 +303,9 @@ function showTuner(song, settings) {
       </div>
       ${settings.autoStartAfterTuning ? '<div style="color:var(--dim);font-size:.85rem">The song starts automatically once every string matches.</div>' : ''}
     `;
-    const stringsEl = document.getElementById('tuner-strings');
-    for (const note of display) {
-      const cell = document.createElement('div');
-      cell.className = 'string-cell target';
-      cell.style.cssText = 'width:74px;height:64px;flex-direction:column;gap:2px;';
-      cell.innerHTML = `<strong style="font-size:1.25rem">${note}</strong>
-        <span class="cents-mini" style="font-size:.75rem;color:var(--dim)">—</span>`;
-      cell.dataset.note = note;
-      stringsEl.appendChild(cell);
-    }
     const finish = () => {
-      if (enterHandler) document.removeEventListener('keydown', enterHandler);
-      tuner.stop();
+      document.removeEventListener('keydown', enterHandler);
+      if (ctrl) ctrl.stop();
       resolve();
     };
     document.getElementById('tuner-skip').addEventListener('click', finish);
@@ -328,47 +315,8 @@ function showTuner(song, settings) {
     };
     document.addEventListener('keydown', enterHandler);
 
-    const tuner = new Tuner();
-    tuner.on('pitch', (freq, note, cents) => {
-      // highlight the target cell this pitch is closest to (±1 semitone)
-      const idx = display.findIndex(n => n === note);
-      const readout = document.getElementById('tuner-readout');
-      const near = Math.abs(cents);
-      if (readout) {
-        readout.innerHTML = `<span>${freq.toFixed(1)} Hz · playing <strong style="color:var(--text)">${note}</strong> —
-          ${near < 5 ? '<span class="in-tune">in tune ✓</span>'
-                     : `${cents > 0 ? 'tune <strong>down</strong> ▼' : 'tune <strong>up</strong> ▲'} ${near.toFixed(0)}¢`}</span>`;
-      }
-      if (idx < 0) return;
-      const cell = stringsEl.children[idx];
-      const mini = cell.querySelector('.cents-mini');
-      if (mini) {
-        mini.textContent = `${cents > 0 ? '+' : ''}${cents.toFixed(0)}¢`;
-        mini.style.color = near < 5 ? 'var(--green)' : near < 20 ? 'var(--amber)' : 'var(--red)';
-      }
-      cell.classList.add('heard');
-      // in tune: within ±10 cents, sustained for 3 detections (~0.4s)
-      if (near < 10) {
-        const n = (streak.get(note) || 0) + 1;
-        streak.set(note, n);
-        if (n >= 3 && !done.has(note)) {
-          done.add(note);
-          cell.classList.add('done');
-          cell.classList.remove('heard');
-          if (mini) { mini.textContent = '✓'; mini.style.color = '#0d2416'; }
-        }
-      } else {
-        streak.set(note, 0);
-      }
-      if (done.size === display.length && settings.autoStartAfterTuning) finish();
-    });
-    tuner.on('level', rms => {
-      const r = document.getElementById('tuner-readout');
-      if (r) r.style.opacity = rms > 0.005 ? 1 : 0.45;
-    });
-    tuner.start().catch(() => {
-      document.getElementById('tuner-readout').textContent = '⚠ microphone unavailable — tune by ear, then press “All tuned”';
-    });
+    const auto = settings.autoStartAfterTuning ? () => finish() : null;
+    let ctrl = mountTuner(document.getElementById('tuner-mount'), { tuning: target, onAllDone: auto });
     ceremonyChrome();
   });
 }
