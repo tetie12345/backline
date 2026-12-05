@@ -364,6 +364,13 @@ async function beginPlayback(song, settings) {
   }
   ensureAudio(song);
   S.audio.src = API.mediaUrl(song.audioFile);
+  // practice stats (before the metadata await so failed loads still count)
+  song.playCount = (song.playCount || 0) + 1;
+  song.lastPracticedAt = Date.now();
+  S.playedSecBase = song.secondsPracticed || 0;
+  S.playedAccum = 0;
+  S.playedAtMark = null;
+  store.save();
   await new Promise(r => {
     S.audio.addEventListener('loadedmetadata', r, { once: true });
     S.audio.addEventListener('error', () => { toast('Audio failed to load — check the file in the Library', true); r(); }, { once: true });
@@ -446,10 +453,35 @@ function playbackWatchdog() {
   if (S.phase !== 'playing' || !S.audio || !S.audio.duration) return;
   const now = performance.now();
   const t = S.audio.currentTime;
+  // practice stats: accumulate played seconds into the song (flushed ~10s)
+  if (S.curSong) {
+    const add = (now - (S.playedAtMark || now)) / 1000;
+    S.playedAtMark = now;
+    if (add > 0 && add < 2 && S.audio && !S.audio.paused) {
+      S.playedAccum = (S.playedAccum || 0) + add;
+      S.curSong.secondsPracticed = Math.round((S.playedSecBase || 0) + S.playedAccum);
+      S._statsDirty = true;
+    }
+  }
+  if (S._statsDirty && !_statsFlushAt) _statsFlushAt = now;
+  if (S._statsDirty && now - (_statsFlushAt || 0) > 10000) {
+    _statsFlushAt = now;
+    S._statsDirty = false;
+    store.save();
+  }
   if (t !== _lastAudioT) { _lastAudioT = t; _lastAdvanceAt = now; return; }
   if (now - _lastAdvanceAt > 2500) {
     _lastAdvanceAt = now;
     if (S.audio.paused) S.audio.play().catch(() => {});
+  }
+}
+let _statsFlushAt = 0;
+
+/** flush accumulated practice seconds immediately (on stop / next song) */
+function flushStats() {
+  if (S._statsDirty && S.curSong) {
+    S._statsDirty = false;
+    store.save();
   }
 }
 
@@ -537,10 +569,15 @@ function onSongEnded() {
 }
 
 function nextSong(fromEnded = false) {
+  flushStats();
   const songs = queueSongs();
   if (!songs.length) { stopAll(); return; }
   if (S.songIdx >= songs.length - 1) {
     const label = S.mode === 'setlist' ? 'Setlist finished 🎸' : 'End of queue 🎸';
+    if (S.mode === 'setlist') {
+      const sl = store.setlist(S.setlistId);
+      if (sl) { sl.runCount = (sl.runCount || 0) + 1; sl.lastRunAt = Date.now(); store.save(); }
+    }
     toast(label);
     stopAll();
     return;
@@ -550,6 +587,7 @@ function nextSong(fromEnded = false) {
 }
 
 function stopPlayback() {
+  flushStats();
   if (S.audio) { S.audio.pause(); S.audio.currentTime = 0; }
   try { S.atApi?.pause?.(); } catch {}
   stopSongMetronome();

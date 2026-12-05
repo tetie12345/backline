@@ -1,5 +1,5 @@
 // Library view + add-song wizard.
-import { API, api, store, toast, fmtTime, tuningName, sameTuning } from '../api.js';
+import { API, api, store, toast, fmtTime, tuningName, sameTuning, relTime } from '../api.js';
 import { openModal, closeModal, navigate } from '../app.js';
 import { AT } from '../tabs/alphatab.js'; // tab editor preview only (render, no sound)
 import { watchJobs, startDownload } from '../jobs.js';
@@ -87,6 +87,11 @@ function drawSongs() {
         <span class="tuning-badge" title="tuning">🎯 ${tuningName(s.tuning)}</span>
         ${s.tempoBpm ? `<span>♩ ${s.tempoBpm}</span>` : ''}
       </div>
+      ${(s.playCount || s.secondsPracticed) ? `<div class="meta-row practice-stat" style="color:var(--dim);font-size:.8rem">
+        ${s.playCount ? `<span title="times practiced">×${s.playCount}</span>` : ''}
+        ${s.secondsPracticed ? `<span title="total practice time">⏳ ${fmtTime(s.secondsPracticed)}</span>` : ''}
+        ${s.lastPracticedAt ? `<span title="last practiced">${relTime(s.lastPracticedAt)}</span>` : ''}
+      </div>` : ''}
       <div class="flags">
         ${s.audioFile ? '<span class="badge ok">audio ✓</span>' : '<span class="badge missing">no audio</span>'}
         ${s.tabFile || s.tabOverrideTex ? '<span class="badge ok">tab ✓</span>' : '<span class="badge missing">no tab</span>'}

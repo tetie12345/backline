@@ -1,5 +1,5 @@
 // Setlists view: list of setlists, editor with drag-reorder and settings.
-import { store, toast, fmtTime, sameTuning } from '../api.js';
+import { store, toast, fmtTime, sameTuning, relTime } from '../api.js';
 import { navigate } from '../app.js';
 
 export function renderSetlists(host) {
@@ -7,6 +7,7 @@ export function renderSetlists(host) {
     <div class="page-head">
       <h1>Setlists</h1>
       <span class="spacer"></span>
+      <button class="btn" id="import-setlist-btn" title="import a .backline.json export">⭱ Import</button>
       <button class="btn primary" id="new-setlist-btn">+ New setlist</button>
     </div>
     <div id="setlists-body"></div>
@@ -16,7 +17,64 @@ export function renderSetlists(host) {
     store.state.setlists.push(sl);
     store.save().then(() => drawList()).then(() => openEditor(sl.id));
   });
+  document.getElementById('import-setlist-btn').addEventListener('click', importSetlist);
   drawList();
+}
+
+// ---- export / import (share a setlist + its songs as one .backline.json) ----
+function exportSetlist(sl) {
+  const songs = sl.songIds.map(id => store.song(id)).filter(Boolean)
+    .map(s => ({ ...s, id: undefined })); // fresh ids on the importing machine
+  const data = {
+    app: 'backline', version: 1,
+    setlist: { ...sl, id: undefined, songIds: undefined, runCount: undefined, lastRunAt: undefined },
+    songs,
+  };
+  const blob = new Blob([JSON.stringify(data, null, 1)], { type: 'application/json' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `backline-${sl.name.replace(/[^\w.-]+/g, '_')}.json`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  toast(`Exported “${sl.name}” — share the .json file`);
+}
+
+function importSetlist() {
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = '.json,application/json';
+  inp.style.display = 'none';
+  document.body.appendChild(inp); // keep it alive while the file dialog is open
+  inp.addEventListener('change', async () => {
+    const f = inp.files[0]; if (!f) return;
+    try {
+      const data = JSON.parse(await f.text());
+      if (data.app !== 'backline' || !Array.isArray(data.songs) || !data.setlist) {
+        throw new Error('not a Backline export file');
+      }
+      const idMap = new Map();
+      for (const s of data.songs) {
+        const fresh = store.newId();
+        idMap.set(s.id, fresh);
+        store.state.songs.push({ ...s, id: fresh, notes: s.notes || [] });
+      }
+      const sl = data.setlist;
+      store.state.setlists.push({
+        ...sl,
+        id: store.newId(),
+        songIds: (sl.songIds || []).map(id => idMap.get(id)).filter(Boolean),
+        runCount: 0,
+      });
+      await store.save();
+      drawList();
+      toast(`Imported “${sl.name}” with ${data.songs.length} song${data.songs.length === 1 ? '' : 's'}`);
+    } catch (e) {
+      toast('Import failed: ' + e.message, true);
+    } finally {
+      inp.remove();
+    }
+  });
+  inp.click();
 }
 
 function drawList() {
@@ -39,9 +97,10 @@ function drawList() {
         <div style="flex:1">
           <div style="font-weight:700;font-size:1.05rem">${esc(sl.name)}</div>
           <div style="color:var(--dim);font-size:.85rem">${songs.length} song${songs.length === 1 ? '' : 's'} · ~${fmtTime(total)} ·
-            pause ${sl.settings.pauseSec}s · count-in ${sl.settings.countInBars} bar${sl.settings.countInBars === 1 ? '' : 's'}${sl.settings.metronome ? ' · metronome on' : ''}</div>
+          pause ${sl.settings.pauseSec}s · count-in ${sl.settings.countInBars} bar${sl.settings.countInBars === 1 ? '' : 's'}${sl.settings.metronome ? ' · metronome on' : ''}${sl.runCount ? ` · played ×${sl.runCount}${sl.lastRunAt ? ' · ' + relTime(sl.lastRunAt) : ''}` : ''}</div>
         </div>
         <button class="btn primary play-btn">▶ Play setlist</button>
+        <button class="btn export-btn" title="export this setlist + its songs as a .json file">⭳ Export</button>
         <button class="btn edit-btn">Edit</button>
         <button class="btn ghost danger del-btn">✕</button>
       </div>
@@ -49,6 +108,7 @@ function drawList() {
     `;
     card.querySelector('.play-btn').addEventListener('click', async () => { await store.save(); navigate('player', sl.id, { autoStart: true }); });
     card.querySelector('.edit-btn').addEventListener('click', () => openEditor(sl.id));
+    card.querySelector('.export-btn').addEventListener('click', () => exportSetlist(sl));
     card.querySelector('.del-btn').addEventListener('click', async () => {
       if (!confirm(`Delete setlist “${sl.name}”?`)) return;
       store.state.setlists = setlists.filter(x => x !== sl);

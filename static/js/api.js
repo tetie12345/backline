@@ -114,3 +114,13 @@ export function sameTuning(a, b) {
   if (na.length !== nb.length) return false;
   return na.every((x, i) => x === nb[i]);
 }
+
+/** "2d ago" style relative time for practice stats */
+export function relTime(ts) {
+  if (!ts) return '';
+  const s = (Date.now() - ts) / 1000;
+  if (s < 90) return 'just now';
+  if (s < 3600) return Math.round(s / 60) + 'm ago';
+  if (s < 86400) return Math.round(s / 3600) + 'h ago';
+  return Math.round(s / 86400) + 'd ago';
+}
