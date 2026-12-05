@@ -703,19 +703,19 @@ def _newest_audio_file(before: set[str], started: float) -> Optional[Path]:
     return fallback[-1] if fallback else None
 
 
-def _spotdl_cmd(query: str) -> list[str]:
+def _spotdl_cmd(query: str, output_dir: Optional[str] = None) -> list[str]:
     """spotdl invocation. Python buffers stdout in 8KB blocks when piped, which
     swallows all progress output until exit — run its python entry script with
     -u (unbuffered) when the bin is a python script; other bins (tests) run as-is."""
     bin_path = _spotdl_bin()
+    out = output_dir or str(AUDIO_DIR)
     try:
         first = open(bin_path, "r", errors="replace").readline()
     except OSError:
         first = ""
     if "python" in first:  # python console-script shim → force line buffering
-        return [sys.executable, "-u", bin_path, "download", query,
-                "--output", str(AUDIO_DIR), "--threads", "1"]
-    return [bin_path, "download", query, "--output", str(AUDIO_DIR), "--threads", "1"]
+        return [sys.executable, "-u", bin_path, "download", query, "--output", out, "--threads", "1"]
+    return [bin_path, "download", query, "--output", out, "--threads", "1"]
 
 
 def _run_spotdl_job(job: dict[str, Any]) -> None:
@@ -724,9 +724,13 @@ def _run_spotdl_job(job: dict[str, Any]) -> None:
             return
         job["status"] = "running"
         job["message"] = "Starting downloader…"
-        before = {p.name for p in AUDIO_DIR.iterdir()}
         started = time.time()
-        cmd = _spotdl_cmd(job["query"])
+        # per-job staging dir: with 2 concurrent downloads, a "newest file in
+        # AUDIO_DIR" scan would sometimes grab the OTHER job's file — staging
+        # makes the job↔file assignment exact.
+        staging = AUDIO_DIR / f".staging-{job['id']}"
+        staging.mkdir(parents=True, exist_ok=True)
+        cmd = _spotdl_cmd(job["query"], str(staging))
         try:
             # spotdl/yt-dlp only stream their progress bars when stdout is a
             # terminal — a pipe gets nothing until the process exits. Give them
@@ -780,15 +784,21 @@ def _run_spotdl_job(job: dict[str, Any]) -> None:
             code = proc.wait(timeout=30)
             if code != 0:
                 raise RuntimeError("spotdl failed (exit %s)" % code)
-            dest = _newest_audio_file(before, started)
-            if dest is None:
+            produced = [p for p in staging.iterdir()
+                        if p.is_file() and p.suffix.lower() in _AUDIO_EXTS]
+            if not produced:
                 raise RuntimeError("spotdl produced no audio file")
+            dest = _unique_path(AUDIO_DIR / produced[0].name)
+            shutil.move(str(produced[0]), str(dest))
+            for extra in produced[1:]:
+                shutil.move(str(extra), str(_unique_path(AUDIO_DIR / extra.name)))
             title = dest.stem
             if " - " in title:
                 title = title.split(" - ", 1)[1]
             job["audioFile"] = f"audio/{dest.name}"
             job["duration"] = _ffprobe_duration(dest)
             job["title"] = title
+            job["message"] = f"Got: {dest.stem}"
             job["progress"] = 100
             job["message"] = "Done"
             job["status"] = "done"
@@ -796,6 +806,8 @@ def _run_spotdl_job(job: dict[str, Any]) -> None:
             job["status"] = "error"
             job["message"] = "Failed"
             job["error"] = str(e)[:300]
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
 
 
 @app.post("/api/download")

@@ -33,6 +33,7 @@ const LEAD_IN = 0.1;         // scheduling lead-in before the first click (s)
 const PUMP_MS = 40;          // loop scheduler backstop tick (ms)
 const CLICK_HZ = { normal: 880, accent: 1760, go: 2000 };
 const CLICK_S = { normal: 0.055, accent: 0.085, go: 0.12 };
+const CLICK_GAIN = { normal: 0.9, accent: 1.0, go: 1.0 };
 
 export class Metronome {
   constructor(bpm = 100, opts = {}) {
@@ -194,7 +195,7 @@ export class Metronome {
     osc.type = 'sine';
     osc.frequency.value = CLICK_HZ[kind];
     g.gain.setValueAtTime(0.0001, when);
-    g.gain.exponentialRampToValueAtTime(go ? 0.95 : accent ? 0.85 : 0.6, when + 0.002);
+    g.gain.exponentialRampToValueAtTime(go ? 1.0 : accent ? 1.0 : CLICK_GAIN[kind], when + 0.002);
     g.gain.exponentialRampToValueAtTime(0.0001, when + CLICK_S[kind]);
     osc.connect(g).connect(this._out);
     osc.start(when);

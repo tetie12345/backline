@@ -45,9 +45,10 @@ export function renderPlayer(host, setlistId, opts = {}) {
             <button class="btn" id="tr-pause">⏸ Pause</button>
             <button class="btn" id="tr-next">⏭ Next song</button>
             <button class="btn" id="tr-stop">⏹ Stop</button>
+            <span id="beat-dot" title="metronome beat" style="width:14px;height:14px;border-radius:50%;background:var(--bg3);border:1px solid var(--line);display:inline-block;transition:transform .05s, background .05s"></span>
             <span class="grow"></span>
             <button class="btn toggle-btn" id="tr-loop" title="loop this song (L)">🔁 Loop song</button>
-            <button class="btn toggle-btn" id="tr-a" title="set loop start">A</button>
+            <button class="btn toggle-btn" id="tr-a" title="set loop start — press again to clear the loop">A</button>
             <button class="btn toggle-btn" id="tr-b" title="set loop end">B</button>
             <button class="btn" id="tr-offset-title" title="tab/audio sync offset — adjusts when the tab cursor runs ahead or behind the audio">sync <span id="tr-offset">0ms</span></button>
             <button class="btn small" id="tr-offset-minus" title="cursor later / audio earlier (←)">−</button>
@@ -85,7 +86,10 @@ export function renderPlayer(host, setlistId, opts = {}) {
     const sl = store.setlist(S.setlistId);
     if (sl?.songIds.length) { S.songIdx = Math.min(S.songIdx, sl.songIds.length - 1); showQueuedSong(); }
   } else if (store.songs().length) {
-    S.mode = 'single'; S.curSong = null; // user picks from sidebar
+    S.mode = 'single';
+    S.setlistId = null;
+    S.songIdx = 0;              // single mode walks the library via next/skip too
+    S.curSong = null;
   }
   updateNowPanel();
   tickLoop();
@@ -130,7 +134,17 @@ function wireTransport() {
   document.getElementById('tr-next').addEventListener('click', () => nextSong());
   document.getElementById('tr-stop').addEventListener('click', stopAll);
   document.getElementById('tr-loop').addEventListener('click', () => { S.loopSong = !S.loopSong; refreshToggles(); });
-  document.getElementById('tr-a').addEventListener('click', () => { S.loopA = curAudioTime(); toast('Loop start: ' + fmtTime(S.loopA)); refreshToggles(); });
+  document.getElementById('tr-a').addEventListener('click', () => {
+    if (S.loopA != null) {           // A is a toggle: press again to clear the loop
+      S.loopA = S.loopB = null;
+      toast('Loop cleared');
+      refreshToggles();
+      return;
+    }
+    S.loopA = curAudioTime();
+    toast('Loop start: ' + fmtTime(S.loopA) + (S.loopB != null ? '' : ' — press B to set the end'));
+    refreshToggles();
+  });
   document.getElementById('tr-b').addEventListener('click', () => {
     if (S.loopA == null) return toast('Set A first', true);
     S.loopB = curAudioTime();
@@ -163,7 +177,7 @@ function onKey(e) {
   const k = e.key.toLowerCase();
   if (k === ' ') { e.preventDefault(); togglePause(); }
   else if (k === 'l') { S.loopSong = !S.loopSong; refreshToggles(); }
-  else if (k === 'a') { S.loopA = curAudioTime(); toast('Loop start: ' + fmtTime(S.loopA)); refreshToggles(); }
+  else if (k === 'a') { document.getElementById('tr-a').click(); }
   else if (k === 'b') { document.getElementById('tr-b').click(); }
   else if (k === 'n') { addNoteHere(); }
   else if (k === 'arrowleft') { nudgeOffset(e.shiftKey ? -5 : -50); }
@@ -216,7 +230,28 @@ function runCeremony(song, needTuning) {
 
   c.classList.remove('hidden');
   c.innerHTML = '<div style="color:var(--dim)">Preparing…</div>';
+  ceremonyChrome();
   proceed().catch(e => { c.classList.add('hidden'); toast(e.message, true); });
+}
+
+/** The ceremony's always-reachable escape hatch (re-added after each screen render). */
+function ceremonyChrome() {
+  const c = document.getElementById('ceremony');
+  const skip = document.createElement('button');
+  skip.className = 'btn ghost';
+  skip.id = 'cer-skip-song';
+  skip.textContent = '⏭ Skip song';
+  skip.style.position = 'fixed';
+  skip.style.bottom = '26px';
+  skip.style.right = '30px';
+  skip.style.zIndex = '45';
+  skip.addEventListener('click', () => {
+    c.classList.add('hidden');
+    stopPlayback();
+    S.phase = 'idle';
+    nextSong();
+  });
+  c.appendChild(skip);
 }
 
 function showPause(song, sec) {
@@ -233,6 +268,7 @@ function showPause(song, sec) {
       <button class="btn primary" id="pause-skip">Start now →</button>
     `;
     document.getElementById('pause-skip').addEventListener('click', () => { clearInterval(t); resolve(); });
+    ceremonyChrome();
     let left = sec;
     const t = setInterval(() => {
       left -= 1;
@@ -254,16 +290,18 @@ function showTuner(song, settings) {
     const target = (song.tuning || []).slice(); // e.g. ["E2","A2","D3","G3","B3","E4"]
     const display = [...target].reverse();       // low string on the left
     const done = new Set();
+    const streak = new Map();                    // note -> consecutive in-tune frames
     c.innerHTML = `
       <div class="wait-title">Tuning change</div>
       <div class="wait-next">This song needs a different tuning than the one before.<br>
-        Plug in or unmute, pick each string, and Backline will tell you when it matches.</div>
+        Plug in or unmute, pick each string a few times — its box lights up when it's in tune.</div>
       <div id="tuner-panel">
         <div id="tuner-strings" style="display:flex;gap:10px"></div>
         <div id="tuner-readout">listening…</div>
-        <div style="display:flex;gap:8px">
+        <div style="display:flex;gap:8px;align-items:center">
           <button class="btn small" id="tuner-mark">All tuned ✓</button>
-          <button class="btn small ghost" id="tuner-skip">Skip →</button>
+          <button class="btn small ghost" id="tuner-skip">Skip tuner →</button>
+          <span style="color:var(--dim);font-size:.85rem">or press <kbd>Enter</kbd></span>
         </div>
       </div>
       ${settings.autoStartAfterTuning ? '<div style="color:var(--dim);font-size:.85rem">The song starts automatically once every string matches.</div>' : ''}
@@ -272,24 +310,55 @@ function showTuner(song, settings) {
     for (const note of display) {
       const cell = document.createElement('div');
       cell.className = 'string-cell target';
-      cell.textContent = note;
+      cell.style.cssText = 'width:74px;height:64px;flex-direction:column;gap:2px;';
+      cell.innerHTML = `<strong style="font-size:1.25rem">${note}</strong>
+        <span class="cents-mini" style="font-size:.75rem;color:var(--dim)">—</span>`;
       cell.dataset.note = note;
       stringsEl.appendChild(cell);
     }
-    const finish = () => { tuner.stop(); resolve(); };
+    const finish = () => {
+      if (enterHandler) document.removeEventListener('keydown', enterHandler);
+      tuner.stop();
+      resolve();
+    };
     document.getElementById('tuner-skip').addEventListener('click', finish);
     document.getElementById('tuner-mark').addEventListener('click', finish);
+    const enterHandler = (e) => {
+      if (e.key === 'Enter' && !['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName)) finish();
+    };
+    document.addEventListener('keydown', enterHandler);
 
     const tuner = new Tuner();
     tuner.on('pitch', (freq, note, cents) => {
-      const cell = [...stringsEl.children].find(x => x.textContent === note);
-      document.getElementById('tuner-readout').innerHTML =
-        `<span>${freq.toFixed(1)} Hz · ${note} ${cents >= 0 ? '▲' : '▼'} ${Math.abs(cents).toFixed(0)}¢</span>`;
-      if (!cell) return;
-      if (Math.abs(cents) < 8) {
-        if (!done.has(note)) { done.add(note); cell.classList.add('done'); cell.classList.remove('heard'); }
+      // highlight the target cell this pitch is closest to (±1 semitone)
+      const idx = display.findIndex(n => n === note);
+      const readout = document.getElementById('tuner-readout');
+      const near = Math.abs(cents);
+      if (readout) {
+        readout.innerHTML = `<span>${freq.toFixed(1)} Hz · playing <strong style="color:var(--text)">${note}</strong> —
+          ${near < 5 ? '<span class="in-tune">in tune ✓</span>'
+                     : `${cents > 0 ? 'tune <strong>down</strong> ▼' : 'tune <strong>up</strong> ▲'} ${near.toFixed(0)}¢`}</span>`;
+      }
+      if (idx < 0) return;
+      const cell = stringsEl.children[idx];
+      const mini = cell.querySelector('.cents-mini');
+      if (mini) {
+        mini.textContent = `${cents > 0 ? '+' : ''}${cents.toFixed(0)}¢`;
+        mini.style.color = near < 5 ? 'var(--green)' : near < 20 ? 'var(--amber)' : 'var(--red)';
+      }
+      cell.classList.add('heard');
+      // in tune: within ±10 cents, sustained for 3 detections (~0.4s)
+      if (near < 10) {
+        const n = (streak.get(note) || 0) + 1;
+        streak.set(note, n);
+        if (n >= 3 && !done.has(note)) {
+          done.add(note);
+          cell.classList.add('done');
+          cell.classList.remove('heard');
+          if (mini) { mini.textContent = '✓'; mini.style.color = '#0d2416'; }
+        }
       } else {
-        cell.classList.add('heard');
+        streak.set(note, 0);
       }
       if (done.size === display.length && settings.autoStartAfterTuning) finish();
     });
@@ -300,6 +369,7 @@ function showTuner(song, settings) {
     tuner.start().catch(() => {
       document.getElementById('tuner-readout').textContent = '⚠ microphone unavailable — tune by ear, then press “All tuned”';
     });
+    ceremonyChrome();
   });
 }
 
@@ -317,12 +387,14 @@ function showCountIn(song, settings) {
     `;
     let cancelled = false;
     document.getElementById('ci-skip').addEventListener('click', () => { cancelled = true; try { m.stop(); } catch {} resolve(); });
+    ceremonyChrome();
     const m = new Metronome(bpm);
     const beats = bars * 4;
     let heard = 0;
     m.onTick((i, total) => {
       const el = document.getElementById('countin-number');
       if (el) el.textContent = String(beats - i);
+      pulseBeat(i % 4 === 0);
     });
     m.start({ bars }).then(() => { if (!cancelled) resolve(); }).catch(() => resolve());
   });
@@ -354,15 +426,30 @@ async function beginPlayback(song, settings) {
   try { S.atApi?.setExternalOffsetMs?.(S.offsetMs); } catch {}
   S.audio.play().catch(e => toast('Playback blocked: ' + e.message, true));
   S.phase = 'playing';
-  // metronome during song
+  // metronome during song — clicks + visible beat pulse
   stopSongMetronome();
   if (settings.metronomeDuringSong) {
     const bpm = song.tempoBpm || S.atApi?.tempoBpm?.() || 120;
     S.songMetronome = new Metronome(bpm);
-    S.songMetronome.onTick(() => {});
+    S.songMetronome.onTick((i, total, down) => pulseBeat(down));
     S.songMetronome.start({ bars: 0, loop: true }).catch(() => {});
   }
   updateNowPanel();
+}
+
+let _beatTimer = 0;
+function pulseBeat(down) {
+  const dot = document.getElementById('beat-dot');
+  if (!dot) return;
+  dot.style.background = down ? 'var(--amber)' : 'var(--blue)';
+  dot.style.borderColor = dot.style.background;
+  dot.style.transform = 'scale(1.5)';
+  clearTimeout(_beatTimer);
+  _beatTimer = setTimeout(() => {
+    dot.style.background = 'var(--bg3)';
+    dot.style.borderColor = 'var(--line)';
+    dot.style.transform = 'scale(1)';
+  }, 120);
 }
 
 // ---------------------------------------------------------------- audio + sync
@@ -389,11 +476,38 @@ function tickLoop() {
     if (document.getElementById('tab-container')) {
       drawProgress();
       checkAbLoop();
+      autoScrollTab();
     }
     S.raf = requestAnimationFrame(step);
   };
   cancelAnimationFrame(S.raf);
   S.raf = requestAnimationFrame(step);
+}
+
+let _lastAutoScroll = 0;
+function autoScrollTab() {
+  // keep the tab cursor visible while playing (external-media mode does not
+  // engage alphaTab's own auto-scroll reliably)
+  if (S.phase !== 'playing') return;
+  const now = performance.now();
+  if (now - _lastAutoScroll < 120) return;   // throttle: smooth but cheap
+  const box = document.getElementById('tab-container');
+  if (!box) return;
+  const cursor = box.querySelector('.at-cursor, [class*="cursor"]');
+  if (!cursor) return;
+  const cr = cursor.getBoundingClientRect();
+  const br = box.getBoundingClientRect();
+  if (!cr.width && !cr.height) return;
+  const rel = cr.left - br.left;
+  const zoneStart = br.width * 0.12;
+  const zoneEnd = br.width * 0.55;
+  if (rel > zoneEnd || rel < zoneStart - 40) {
+    const delta = rel > zoneEnd ? (rel - br.width * 0.3) : (rel - zoneStart);
+    box.scrollLeft += delta;
+    _lastAutoScroll = now;
+  } else {
+    _lastAutoScroll = now;
+  }
 }
 
 function drawProgress() {
@@ -454,9 +568,10 @@ function onSongEnded() {
 
 function nextSong(fromEnded = false) {
   const songs = queueSongs();
-  if (S.mode !== 'setlist') { stopPlayback(); S.phase = 'idle'; return; }
+  if (!songs.length) { stopAll(); return; }
   if (S.songIdx >= songs.length - 1) {
-    toast('Setlist finished 🎸');
+    const label = S.mode === 'setlist' ? 'Setlist finished 🎸' : 'End of queue 🎸';
+    toast(label);
     stopAll();
     return;
   }
