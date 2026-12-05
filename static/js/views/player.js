@@ -424,7 +424,11 @@ async function beginPlayback(song, settings) {
   S.audio.currentTime = 0;
   // hand the cursor to alphaTab's external-media wiring; offset included
   try { S.atApi?.setExternalOffsetMs?.(S.offsetMs); } catch {}
-  S.audio.play().catch(e => toast('Playback blocked: ' + e.message, true));
+  S.audio.play().catch(() => {
+    // transient-activation edge: if the gesture expired during the ceremony,
+    // retry shortly after (Electron's autoplay policy normally allows this)
+    setTimeout(() => { try { S.audio.play().catch(() => {}); } catch {} }, 400);
+  });
   S.phase = 'playing';
   // metronome during song — clicks + visible beat pulse
   stopSongMetronome();
@@ -477,6 +481,7 @@ function tickLoop() {
       drawProgress();
       checkAbLoop();
       autoScrollTab();
+      playbackWatchdog();
     }
     S.raf = requestAnimationFrame(step);
   };
@@ -484,26 +489,43 @@ function tickLoop() {
   S.raf = requestAnimationFrame(step);
 }
 
+// self-healing: if we think we're playing but the audio is paused/stalled,
+// nudge it back to life. Guards against autoplay-policy quirks, external-media
+// races and the like — the show must go on.
+let _lastAudioT = -1;
+let _lastAdvanceAt = 0;
+function playbackWatchdog() {
+  if (S.phase !== 'playing' || !S.audio || !S.audio.duration) return;
+  const now = performance.now();
+  const t = S.audio.currentTime;
+  if (t !== _lastAudioT) { _lastAudioT = t; _lastAdvanceAt = now; return; }
+  if (now - _lastAdvanceAt > 2500) {
+    _lastAdvanceAt = now;
+    if (S.audio.paused) S.audio.play().catch(() => {});
+  }
+}
+
 let _lastAutoScroll = 0;
 function autoScrollTab() {
   // keep the tab cursor visible while playing (external-media mode does not
-  // engage alphaTab's own auto-scroll reliably)
+  // engage alphaTab's own auto-scroll reliably). alphaTab's scroll container
+  // is div.alphaTab inside our container; the moving highlight is .at-cursor-bar.
   if (S.phase !== 'playing') return;
   const now = performance.now();
   if (now - _lastAutoScroll < 120) return;   // throttle: smooth but cheap
   const box = document.getElementById('tab-container');
   if (!box) return;
-  const cursor = box.querySelector('.at-cursor, [class*="cursor"]');
+  const scroller = box.querySelector('.alphaTab') || box;
+  if (scroller.scrollWidth <= scroller.clientWidth + 10) return; // nothing to scroll
+  const cursor = box.querySelector('.at-cursor-bar') || box.querySelector('[class*="cursor"]');
   if (!cursor) return;
   const cr = cursor.getBoundingClientRect();
-  const br = box.getBoundingClientRect();
+  const sr = scroller.getBoundingClientRect();
   if (!cr.width && !cr.height) return;
-  const rel = cr.left - br.left;
-  const zoneStart = br.width * 0.12;
-  const zoneEnd = br.width * 0.55;
-  if (rel > zoneEnd || rel < zoneStart - 40) {
-    const delta = rel > zoneEnd ? (rel - br.width * 0.3) : (rel - zoneStart);
-    box.scrollLeft += delta;
+  const rel = cr.left - sr.left;
+  const zoneEnd = sr.width * 0.55;
+  if (rel > zoneEnd) {
+    scroller.scrollLeft += rel - sr.width * 0.28;
     _lastAutoScroll = now;
   } else {
     _lastAutoScroll = now;
