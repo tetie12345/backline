@@ -40,6 +40,9 @@ Web-only alternative (no window): `./run.sh` → http://localhost:8642.
     click any note to jump straight back
   - Songs without audio are flagged in the Library and skipped during a run —
     add the audio and they slot right back in.
+- **Tuner any time** — the 🎯 button in the top bar opens the tuner whenever you
+  want (target-tuning selector: Standard, Drop D, D Standard, half-step down,
+  Drop C, Open G, or the current song's tuning) — no tuning change needed.
 - **Tab editor** — every song's tab can be replaced by your own `.gp`/MusicXML
   file or edited as alphaTex source with a live preview.
 
