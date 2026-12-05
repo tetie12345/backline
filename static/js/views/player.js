@@ -568,8 +568,11 @@ function seekTo(sec) {
 
 function togglePause() {
   if (S.phase === 'playing') {
-    if (S.audio && S.audio.duration && !S.audio.paused) { S.audio.pause(); S.phase = 'paused'; }
-    const p = document.getElementById('tr-play'); if (p) p.textContent = '▶ Resume';
+    if (S.audio && S.audio.duration && !S.audio.paused) {
+      S.audio.pause();
+      S.phase = 'paused';
+      const p = document.getElementById('tr-play'); if (p) p.textContent = '▶ Resume';
+    }
   } else if (S.phase === 'paused') {
     if (S.audio && S.audio.duration) S.audio.play();
     S.phase = 'playing';
