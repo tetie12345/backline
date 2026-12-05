@@ -135,7 +135,7 @@ function queueSongs() {
 
 // ---------------------------------------------------------------- transport
 function wireTransport() {
-  document.getElementById('tr-play').addEventListener('click', () => startSong(S.songIdx));
+  document.getElementById('tr-play').addEventListener('click', () => togglePause());
   document.getElementById('tr-pause').addEventListener('click', togglePause);
   document.getElementById('tr-next').addEventListener('click', () => nextSong());
   document.getElementById('tr-stop').addEventListener('click', stopAll);
@@ -569,9 +569,11 @@ function seekTo(sec) {
 function togglePause() {
   if (S.phase === 'playing') {
     if (S.audio && S.audio.duration && !S.audio.paused) { S.audio.pause(); S.phase = 'paused'; }
+    const p = document.getElementById('tr-play'); if (p) p.textContent = '▶ Resume';
   } else if (S.phase === 'paused') {
     if (S.audio && S.audio.duration) S.audio.play();
     S.phase = 'playing';
+    const p = document.getElementById('tr-play'); if (p) p.textContent = '▶ Playing';
   } else if (S.curSong) {
     startSong(S.songIdx);
   }
