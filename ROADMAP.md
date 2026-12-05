@@ -6,7 +6,7 @@ assume the app's core promise: rehearse a setlist like a real show.
 
 ---
 
-## 1. Metronome sound & volume options — P1, ~1–2 h
+## 1. Metronome sound & volume options — P1, ~1–2 h  ✅ *implemented*
 
 **Why:** the click is one-size-fits-all; players want a quieter/louder or softer
 sound and sometimes a different accent voice.
@@ -44,7 +44,7 @@ sound and sometimes a different accent voice.
 
 ---
 
-## 3. Practice statistics & history — P1, ~1–2 h
+## 3. Practice statistics & history — P1, ~1–2 h  ✅ *implemented (stats + setlist run report)*
 
 **Why:** "how often did I actually practice this set?" is the motivation loop.
 
@@ -66,10 +66,10 @@ sound and sometimes a different accent voice.
 
 **Plan:**
 - Export: serialize a setlist (+ the songs it references, minus audio paths)
-  to a `.backline.json` file downloaded via a blob URL.
+  to a `.backline.json` file downloaded via a blob URL. ✅
 - Import: file picker validates shape (songs + setlist), assigns fresh ids,
-  merges into `store.state`, saves via the existing `PUT /api/state`.
-- No backend change.
+  merges into `store.state`, saves via the existing `PUT /api/state`. ✅
+- No backend change. ✅
 
 ---
 

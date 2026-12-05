@@ -25,6 +25,24 @@
  *                          playback (requires a soundfont). It never fires in
  *                          external-media mode without a soundfont — rely on
  *                          'loaded' (render complete) there instead.
+ *   onBarClick(fn)      -> fires when the user clicks a rendered bar:
+ *                          fn({barIndex, startMs, endMs, startTick, endTick})
+ *                          where startMs/endMs are the bar's start/end on the
+ *                          SAME timeline seekMs() consumes (the score timeline
+ *                          as mapped for external media). Clicks whose beat
+ *                          lookup fails (released over empty space, etc.) are
+ *                          ignored. Returns an unsubscribe function. Also
+ *                          available module-wide as AT.onBarClick(fn), which
+ *                          receives bar clicks from every loaded instance.
+ *   highlightBars(a, b) -> translucent overlay over bars a..b (bar indexes,
+ *                          order-agnostic; missing/undefined b defaults to a
+ *                          single bar). Returns true when overlay rects were
+ *                          placed; before the first render completes the range
+ *                          is remembered and the overlay appears on the next
+ *                          postRenderFinished. Re-applied automatically after
+ *                          re-renders (track toggles). Also AT-level (routes
+ *                          to the most recently loaded instance).
+ *   clearBars()         -> remove the highlight overlay.
  *   durationMs()        -> total song length in ms (original tempo)
  *   totalTicks()        -> total song length in midi ticks
  *   tempoBpm()          -> initial score tempo in BPM
@@ -406,6 +424,26 @@ function wireExternalMedia(at, media, state) {
 const _instances = new Map(); // container element -> wrapper api
 
 /* ------------------------------------------------------------------ */
+/* Module-level bar-click plumbing (AT.onBarClick etc.)                */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Global 'barClick' listeners registered via AT.onBarClick(). Every loaded
+ * instance forwards its bar clicks here so the app can subscribe before (or
+ * without knowing about) the api object returned by AT.load().
+ */
+const _globalBarClickSubs = new Set();
+
+/** Most recently created instance api — routing target for AT.highlightBars/clearBars. */
+let _lastApi = null;
+
+function _emitGlobalBarClick(info) {
+  for (const fn of Array.from(_globalBarClickSubs)) {
+    try { fn(info); } catch (e) { console.error('alphatab.js barClick listener error', e); }
+  }
+}
+
+/* ------------------------------------------------------------------ */
 /* Main loader                                                        */
 /* ------------------------------------------------------------------ */
 
@@ -439,6 +477,12 @@ async function init(source, container, opts = {}) {
         ? alphaTab.PlayerMode.Disabled
         : (externalMedia ? alphaTab.PlayerMode.EnabledExternalMedia
                          : alphaTab.PlayerMode.EnabledAutomatic),
+      // The Backline player owns the transport and implements its own bar-range
+      // selection (onBarClick + highlightBars). alphaTab's built-ins would
+      // seek the synth/media on click and draw a competing playback-range
+      // selection; disable both (callers can still re-enable via opts.settings.player).
+      enableSeekToClick: false,
+      enablePlaybackRangeSelection: false,
     },
   };
   if (opts.scrollElement) settings.player.scrollElement = opts.scrollElement;
@@ -475,13 +519,14 @@ async function init(source, container, opts = {}) {
     mediaUnwire: null,
     mediaOffsetMs: opts.externalOffsetMs || 0,
     mediaRefresh: null,
+    barHighlight: null,     // {from, to} for the bar-range highlight overlay
     destroyed: false,
     mode: minimal ? 'none' : (externalMedia ? 'external' : 'synth'),
   };
 
   state.scoreMap = null; // built on scoreLoaded
 
-  const listeners = { position: [], finished: [], loaded: [], ready: [], error: [], state: [], metronome: [] };
+  const listeners = { position: [], finished: [], loaded: [], ready: [], error: [], state: [], metronome: [], barClick: [] };
   function emit(name, ...args) {
     for (const fn of listeners[name].slice()) {
       try { fn(...args); } catch (e) { console.error('alphatab.js listener error', e); }
@@ -571,6 +616,181 @@ async function init(source, container, opts = {}) {
     console.warn('alphatab.js: metronome event setup failed', e);
   }
 
+  /* ---------------- bar clicks & range highlight ---------------- */
+  /**
+   * Tick of a master bar's start on the axis `tickAtMs`/`msAtTick` live in
+   * (the same axis seekMs() consumes). The generated midi file shifts all
+   * playback ticks by `midiTickShift` (non-zero for scores with pickup
+   * beats); without a midi (minimal mode) the model axis is used as-is.
+   */
+  function masterBarStartTick(masterBar) {
+    let tick = Math.max(0, masterBar.start || 0);
+    if (state.midiMap && at.midiTickShift) tick += at.midiTickShift;
+    return tick;
+  }
+
+  /** {index, start, end} tick range of a master bar on the playback axis. */
+  function barTickRange(masterBar) {
+    const score = state.score || at.score;
+    const bars = score && score.masterBars;
+    const index = (typeof masterBar.index === 'number' && masterBar.index >= 0)
+      ? masterBar.index
+      : (bars ? bars.indexOf(masterBar) : -1);
+    let dur = 0;
+    try { dur = masterBar.calculateDuration() || 0; } catch (e) { dur = 0; }
+
+    const start = masterBarStartTick(masterBar);
+    let end;
+    if (bars && bars.length && index >= 0 && index + 1 < bars.length) {
+      // bars are contiguous: the next bar starts where this one ends
+      end = masterBarStartTick(bars[index + 1]);
+    } else if (at.endTick > 0) {
+      end = at.endTick; // last bar: the player's own end
+    } else {
+      end = start + dur;
+    }
+    if (!(end > start)) end = start + Math.max(1, dur);
+    if (!(end > start)) end = start + 1; // degenerate (empty tail bar) — stay monotonic
+    return { index, start, end };
+  }
+
+  /**
+   * {barIndex, startMs, endMs} for a master bar, mapped through the exact
+   * TempoMap `tickAtMs()`/`seekMs()` consume (midi map, score-model fallback).
+   */
+  function barClickInfo(masterBar) {
+    const r = barTickRange(masterBar);
+    const map = state.midiMap || state.scoreMap;
+    const startMs = map ? map.msAtTick(r.start) : 0;
+    let endMs = map ? map.msAtTick(r.end) : 0;
+    if (!(endMs > startMs)) endMs = startMs;
+    return {
+      barIndex: r.index,
+      startMs: Math.round(startMs * 1000) / 1000,
+      endMs: Math.round(endMs * 1000) / 1000,
+      startTick: r.start,
+      endTick: r.end,
+    };
+  }
+
+  /**
+   * Place the highlight overlay for state.barHighlight into the alphaTab
+   * surface (.at-surface div — the same coordinate space the mouse hit
+   * testing uses). One translucent rect per staff system (i.e. per row),
+   * unioned over all rendered staves of the selected master bars.
+   * Returns false when there is nothing rendered yet (the postRenderFinished
+   * hook re-runs it, so a highlightBars() call before load completes stays
+   * pending).
+   */
+  function renderBarHighlight() {
+    const sel = state.barHighlight;
+    if (!sel || state.destroyed) return false;
+    let systems = null;
+    try {
+      const lookup = at.boundsLookup;
+      systems = lookup && lookup.staffSystems ? Array.from(lookup.staffSystems) : null;
+    } catch (e) { systems = null; }
+    if (!systems || !systems.length) return false;
+
+    let surface = null;
+    try { surface = container.querySelector ? container.querySelector('.at-surface') : null; }
+    catch (e) { surface = null; }
+    const layer = surface || container;
+    if (!layer || typeof layer.appendChild !== 'function') return false;
+
+    let root = null;
+    try { root = layer.querySelector ? layer.querySelector('.bl-bar-highlight-layer') : null; }
+    catch (e) { root = null; }
+    if (!root || !root.isConnected) {
+      root = document.createElement('div');
+      root.className = 'bl-bar-highlight-layer';
+      root.style.position = 'absolute';
+      root.style.left = '0';
+      root.style.top = '0';
+      root.style.width = '100%';
+      root.style.height = '100%';
+      root.style.pointerEvents = 'none';
+      root.style.zIndex = '5';
+      layer.appendChild(root);
+    }
+    root.textContent = '';
+
+    let placed = 0;
+    for (const sys of systems) {
+      if (!sys || !sys.bars) continue;
+      // union the selected master bar(s) across every staff rendered in this system
+      let u = null;
+      for (const barBounds of sys.bars) {
+        if (!barBounds || typeof barBounds.index !== 'number') continue;
+        if (barBounds.index < sel.from || barBounds.index > sel.to) continue;
+        const rb = barBounds.realBounds;
+        if (!rb) continue;
+        if (!u) {
+          u = { x: rb.x, y: rb.y, w: rb.w, h: rb.h };
+        } else {
+          const x2 = Math.max(u.x + u.w, rb.x + rb.w);
+          const y2 = Math.max(u.y + u.h, rb.y + rb.h);
+          u.x = Math.min(u.x, rb.x);
+          u.y = Math.min(u.y, rb.y);
+          u.w = x2 - u.x;
+          u.h = y2 - u.y;
+        }
+      }
+      if (u && u.w > 0 && u.h > 0) {
+        const rect = document.createElement('div');
+        rect.className = 'bl-bar-highlight';
+        rect.style.position = 'absolute';
+        rect.style.left = u.x + 'px';
+        rect.style.top = u.y + 'px';
+        rect.style.width = u.w + 'px';
+        rect.style.height = u.h + 'px';
+        rect.style.background = 'rgba(138, 180, 248, 0.22)';
+        rect.style.outline = '1px solid rgba(138, 180, 248, 0.45)';
+        rect.style.outlineOffset = '-1px';
+        rect.style.borderRadius = '2px';
+        root.appendChild(rect);
+        placed++;
+      }
+    }
+    return placed > 0;
+  }
+
+  function clearBarHighlight() {
+    try {
+      const surface = container.querySelector ? container.querySelector('.at-surface') : null;
+      const layer = surface || container;
+      if (layer && layer.querySelector) {
+        const root = layer.querySelector('.bl-bar-highlight-layer');
+        if (root) root.remove();
+      }
+    } catch (e) { /* ignore */ }
+  }
+
+  // click on a rendered bar: alphaTab resolves the beat under the release
+  // point; walk up to its master bar and map to the seekMs() timeline.
+  // alphaTab 1.9 passes the Beat model directly; accept the older
+  // BeatBounds {beat} wrapper shape too.
+  sub(at.beatMouseUp, (arg) => {
+    try {
+      const beat = arg && arg.beat ? arg.beat : arg;
+      const bar = beat && beat.voice && beat.voice.bar;
+      const masterBar = bar && bar.masterBar;
+      if (!masterBar) return; // lookup failed (empty space, disposed) — ignore click
+      const info = barClickInfo(masterBar);
+      if (!info || info.barIndex < 0) return;
+      emit('barClick', info);
+      _emitGlobalBarClick(info);
+    } catch (e) {
+      // odd score models may fail the lookup — ignore the click
+    }
+  });
+
+  // re-place the highlight overlay whenever the sheet is re-rendered
+  sub(at.postRenderFinished, () => {
+    try { renderBarHighlight(); } catch (e) { /* ignore */ }
+  });
+
+
   /* ---------------- wrapper api ---------------- */
   const api = {
     /** underlying alphaTab.AlphaTabApi (escape hatch) */
@@ -658,6 +878,48 @@ async function init(source, container, opts = {}) {
         const i = listeners[name].indexOf(fn);
         if (i >= 0) listeners[name].splice(i, 1);
       };
+    },
+
+    /**
+     * Subscribe to clicks on rendered bars. Fires with
+     * {barIndex, startMs, endMs, startTick, endTick} — startMs/endMs are on
+     * the same timeline seekMs() consumes. Clicks that don't resolve to a
+     * rendered bar are ignored. Returns unsubscribe.
+     */
+    onBarClick(fn) {
+      if (typeof fn !== 'function') throw new Error('onBarClick: callback function required');
+      listeners.barClick.push(fn);
+      return () => {
+        const i = listeners.barClick.indexOf(fn);
+        if (i >= 0) listeners.barClick.splice(i, 1);
+      };
+    },
+
+    /**
+     * Translucent overlay over the bar range [a..b] (bar indexes, any order;
+     * a single bar when b is omitted). Returns true once overlay rects were
+     * placed; called before the first render completes it is remembered and
+     * re-applied on every re-render until it can be placed.
+     */
+    highlightBars(fromBar, toBar) {
+      const score = state.score || at.score;
+      const total = score && score.masterBars ? score.masterBars.length : 0;
+      if (!total) return false;
+      let a = fromBar === undefined || fromBar === null ? NaN : Math.round(Number(fromBar));
+      let b = toBar === undefined || toBar === null ? a : Math.round(Number(toBar));
+      if (!Number.isFinite(a) || !Number.isFinite(b)) return false;
+      if (a > b) { const t = a; a = b; b = t; }
+      a = Math.max(0, a);
+      b = Math.min(total - 1, b);
+      if (a > b) return false;
+      state.barHighlight = { from: a, to: b };
+      return renderBarHighlight();
+    },
+
+    /** Remove the bar-range highlight overlay (and the pending range). */
+    clearBars() {
+      state.barHighlight = null;
+      clearBarHighlight();
     },
 
     /* ---- dimensions / tempo ---- */
@@ -767,6 +1029,8 @@ async function init(source, container, opts = {}) {
     destroy() {
       if (state.destroyed) return;
       state.destroyed = true;
+      state.barHighlight = null;
+      clearBarHighlight();
       if (state.mediaUnwire) { state.mediaUnwire(); state.mediaUnwire = null; }
       for (const s of state.subs) {
         try { if (s && s.off) s.off(); } catch (e) { /* ignore */ }
@@ -774,6 +1038,7 @@ async function init(source, container, opts = {}) {
       state.subs.length = 0;
       try { at.destroy(); } catch (e) { /* ignore */ }
       if (_instances.get(container) === api) _instances.delete(container);
+      if (_lastApi === api) _lastApi = null;
     },
 
     /* ---- debug/introspection (non-contract, for tests & troubleshooting) ---- */
@@ -818,6 +1083,7 @@ async function init(source, container, opts = {}) {
   if (externalMedia) api.setExternalMedia(externalMedia);
 
   _instances.set(container, api);
+  _lastApi = api;
 
   /* ---------------- await render completion ---------------- */
   await new Promise((resolve, reject) => {
@@ -857,7 +1123,26 @@ export async function loadTex(tex, container, opts = {}) {
   return init({ tex }, container, opts);
 }
 
-/** The full module surface also as a single const (per SPEC contract). */
-export const AT = { load, loadTex, AT_VERSION, AT_CDN_URL, SOUND_FONT_URL, midiToNoteName };
+/**
+ * The full module surface as a single const (per SPEC contract).
+ *
+ * Bar-click helpers at module level: AT.onBarClick receives clicks from every
+ * loaded instance; AT.highlightBars/AT.clearBars route to the most recently
+ * loaded instance (per-instance versions live on the AT.load() api object).
+ */
+export const AT = {
+  load, loadTex, AT_VERSION, AT_CDN_URL, SOUND_FONT_URL, midiToNoteName,
+  onBarClick(fn) {
+    if (typeof fn !== 'function') throw new Error('AT.onBarClick: callback function required');
+    _globalBarClickSubs.add(fn);
+    return () => { _globalBarClickSubs.delete(fn); };
+  },
+  highlightBars(fromBar, toBar) {
+    return _lastApi ? _lastApi.highlightBars(fromBar, toBar) : false;
+  },
+  clearBars() {
+    if (_lastApi) _lastApi.clearBars();
+  },
+};
 
 export default AT;

@@ -6,6 +6,7 @@ import { AT } from '../tabs/alphatab.js';
 import { Metronome } from '../audio/metronome.js';
 import { Tuner } from '../audio/tuner.js';
 import { mountTuner } from '../audio/tuner-panel.js';
+import { renderChordsCard, chordsAvailable } from './chords.js';
 
 const S = {  // player state (module-level, survives re-navigation within a session)
   setlistId: null,
@@ -56,6 +57,7 @@ export function renderPlayer(host, setlistId, opts = {}) {
             </span>
             <button class="btn toggle-btn" id="tr-a" title="set loop start — press again to clear the loop">A</button>
             <button class="btn toggle-btn" id="tr-b" title="set loop end">B</button>
+            <button class="btn toggle-btn" id="tr-barloop" title="loop by bars: click the start bar, then the end bar in the tab (press again to clear)">▮▯ Bar loop</button>
             <button class="btn" id="tr-offset-title" title="tab/audio sync offset — adjusts when the tab cursor runs ahead or behind the audio">sync <span id="tr-offset">0ms</span></button>
             <button class="btn small" id="tr-offset-minus" title="cursor later / audio earlier (←)">−</button>
             <button class="btn small" id="tr-offset-plus" title="cursor earlier / audio later (→)">+</button>
@@ -72,6 +74,10 @@ export function renderPlayer(host, setlistId, opts = {}) {
           <div class="section-h">Notes <span style="text-transform:none;letter-spacing:0">— press <kbd>N</kbd> during playback to note the moment</span></div>
           <button class="btn small" id="note-add">＋ Note at current time</button>
           <div class="notes-list" id="notes-list" style="margin-top:8px"></div>
+        </div>
+        <div class="card" id="chords-card" style="display:none">
+          <div class="section-h">Chords & lyrics</div>
+          <div id="chords-host" style="margin-top:8px"></div>
         </div>
         <div class="card">
           <div class="section-h">Shortcuts</div>
@@ -173,6 +179,45 @@ function wireTransport() {
     toast(`Looping ${fmtTime(S.loopA)}–${fmtTime(S.loopB)}`);
     refreshToggles();
   });
+  // ---- bar-click section loop: arm, then click start bar + end bar in the tab ----
+  S._barLoopArm = null; // null | 'a' | 'b'
+  document.getElementById('tr-barloop').addEventListener('click', () => {
+    if (S._barLoopArm) { // toggle off: clear everything
+      S._barLoopArm = null;
+      S._barLoopBars = null;
+      S.loopA = S.loopB = null;
+      try { S.atApi?.clearBars?.(); } catch {}
+      toast('Bar loop cleared');
+      refreshToggles();
+      return;
+    }
+    S._barLoopArm = 'a';
+    S._barLoopBars = null;
+    S.loopA = S.loopB = null;
+    try { S.atApi?.clearBars?.(); } catch {}
+    toast('Bar loop: click the FIRST bar of the section in the tab');
+    refreshToggles();
+  });
+  const unsubBarClick = AT.onBarClick(({ barIndex, startMs, endMs }) => {
+    if (!S._barLoopArm || S.phase !== 'playing') return;
+    if (S._barLoopArm === 'a') {
+      S._barLoopArm = 'b';
+      S._barLoopBars = [barIndex];
+      S.loopA = startMs / 1000;
+      try { S.atApi?.highlightBars(barIndex, barIndex); } catch {}
+      toast(`Bar loop start: bar ${barIndex + 1} — now click the LAST bar`);
+    } else if (S._barLoopArm === 'b') {
+      const a = S._barLoopBars[0];
+      if (barIndex < a) return toast('End bar must come after the start bar', true);
+      S._barLoopBars = [a, barIndex];
+      S._barLoopArm = null;
+      S.loopB = endMs / 1000;
+      try { S.atApi?.highlightBars(a, barIndex); } catch {}
+      toast(`Bar loop: bars ${a + 1}–${barIndex + 1} (${fmtTime(S.loopA)}–${fmtTime(S.loopB)})`);
+    }
+    refreshToggles();
+  });
+  window.addEventListener('pagehide', () => { try { unsubBarClick(); } catch {} });
   document.getElementById('tr-offset-plus').addEventListener('click', () => nudgeOffset(50));
   document.getElementById('tr-offset-minus').addEventListener('click', () => nudgeOffset(-50));
   document.getElementById('progress-bar').addEventListener('click', e => {
@@ -217,6 +262,18 @@ function showQueuedSong() {
   drawNotes();
   updateNowPanel();
   drawSetlistSidebar();
+  // chords & lyrics card (only for Songsterr-backed songs)
+  const cc = document.getElementById('chords-card');
+  const ch = document.getElementById('chords-host');
+  if (cc && ch) {
+    if (S.curSong && chordsAvailable(S.curSong)) {
+      cc.style.display = '';
+      renderChordsCard(ch, S.curSong);
+    } else {
+      cc.style.display = 'none';
+      ch.innerHTML = '';
+    }
+  }
 }
 
 function jumpToSong(i) {

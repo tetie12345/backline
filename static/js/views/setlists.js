@@ -13,7 +13,7 @@ export function renderSetlists(host) {
     <div id="setlists-body"></div>
   `;
   document.getElementById('new-setlist-btn').addEventListener('click', () => {
-    const sl = { id: store.newId(), name: 'New setlist', songIds: [], settings: { pauseSec: 8, countInBars: 1, metronome: true, metronomeDuringSong: false, autoStartAfterTuning: true } };
+    const sl = { id: store.newId(), name: 'New setlist', songIds: [], settings: { pauseSec: 8, countInBars: 1, metronome: true, metronomeDuringSong: false, autoStartAfterTuning: true, metronomeSound: 'click', metronomeVolume: 0.9 } };
     store.state.setlists.push(sl);
     store.save().then(() => drawList()).then(() => openEditor(sl.id));
   });
@@ -118,6 +118,10 @@ function drawList() {
   }
 }
 
+// Metronome click voices shown in the editor; the value is what views/player.js
+// passes to `new Metronome(bpm, { sound })` (see audio/metronome.js SOUND_PARAMS).
+const SOUND_LABELS = { click: 'Click', woodblock: 'Woodblock', beep: 'Beep', cowbell: 'Cowbell' };
+
 function openEditor(id) {
   const sl = store.setlist(id);
   if (!sl) return;
@@ -128,6 +132,12 @@ function drawEditor(sl) {
   const body = document.getElementById('setlists-body');
   const inList = sl.songIds.map(id => store.song(id)).filter(Boolean);
   const available = store.songs().filter(s => !sl.songIds.includes(s.id));
+  // metronome voice/volume — fall back for setlists saved before these existed
+  const metroSound = SOUND_LABELS[sl.settings.metronomeSound] ? sl.settings.metronomeSound : 'click';
+  const mv = sl.settings.metronomeVolume;
+  const metroVolume = typeof mv === 'number' && Number.isFinite(mv) ? Math.min(1, Math.max(0, mv)) : 0.9;
+  const soundOpts = Object.entries(SOUND_LABELS)
+    .map(([v, lbl]) => `<option value="${v}"${v === metroSound ? ' selected' : ''}>${lbl}</option>`).join('');
   body.innerHTML = `
     <div class="page-head">
       <button class="btn ghost" id="sl-back">← All setlists</button>
@@ -154,6 +164,10 @@ function drawEditor(sl) {
         <span><input type="number" id="st-countin" value="${sl.settings.countInBars}" min="0" max="4" style="width:70px"> bar${''}s${''} of metronome</span>
         <label for="st-metro">Metronome during song</label>
         <input type="checkbox" id="st-metro" ${sl.settings.metronomeDuringSong ? 'checked' : ''}>
+        <label for="st-metro-sound">Metronome sound</label>
+        <span><select id="st-metro-sound">${soundOpts}</select></span>
+        <label for="st-metro-vol">Metronome volume</label>
+        <span><input type="range" id="st-metro-vol" min="0" max="1" step="0.05" value="${metroVolume}"> <span id="st-metro-vol-val" style="color:var(--dim)">${Math.round(metroVolume * 100)}%</span></span>
         <label for="st-autostart">Start automatically once tuning is done</label>
         <input type="checkbox" id="st-autostart" ${sl.settings.autoStartAfterTuning ? 'checked' : ''}>
       </div>
@@ -169,6 +183,10 @@ function drawEditor(sl) {
   }
   document.getElementById('st-metro').addEventListener('change', e => { sl.settings.metronomeDuringSong = e.target.checked; store.save(); });
   document.getElementById('st-autostart').addEventListener('change', e => { sl.settings.autoStartAfterTuning = e.target.checked; store.save(); });
+  document.getElementById('st-metro-sound').addEventListener('change', e => { sl.settings.metronomeSound = e.target.value; store.save(); });
+  const volIn = document.getElementById('st-metro-vol'), volVal = document.getElementById('st-metro-vol-val');
+  volIn.addEventListener('input', () => { volVal.textContent = Math.round(volIn.value * 100) + '%'; }); // live label; save on release
+  volIn.addEventListener('change', e => { sl.settings.metronomeVolume = Number(e.target.value); store.save(); });
 
   function drawSongs() {
     const listEl = document.getElementById('sl-songs');

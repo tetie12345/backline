@@ -8,6 +8,9 @@ Implements the "Server API contract" from SPEC.md:
   GET    /api/songsterr/meta/{songId}            -> {songId, title, artist, tracks, revisionId}
   POST   /api/tab/fetch                          {songId, trackId?} -> cached .gp5 download
   POST   /api/songsterr/video-points/{songId}/{revId}  -> Songsterr timing list passthrough
+  GET    /api/songsterr/chords/{songId}          -> {songId, title, artist, chordpro, ...}
+                                                    (ChordPro text; cached data/tabs/c{songId}.json;
+                                                     404 when Songsterr has no chords sheet)
   POST   /api/media/songsterr-tab/{songId}       -> idempotent tab cache fetch
   POST   /api/media/upload-tab                   multipart field "file" -> data/uploads/
   POST   /api/media/upload-audio                 multipart field "file" -> data/audio/
@@ -63,6 +66,11 @@ SONGSTERR_BASE = os.environ.get("SONGSTERR_BASE", "https://www.songsterr.com").r
 # SONGSTERR_BASE so mocks can point the two hosts wherever they like.
 SONGSTERR_CDN = os.environ.get(
     "SONGSTERR_CDN", "https://dqsljvtekg760.cloudfront.net"
+).rstrip("/")
+# Host serving Songsterr's ChordPro chord sheets ({hash}.chordpro documents).
+# Separate from SONGSTERR_BASE so mocks can point each host wherever they like.
+SONGSTERR_CHORDPRO_CDN = os.environ.get(
+    "SONGSTERR_CHORDPRO_CDN", "https://chordpro1.songsterr.com"
 ).rstrip("/")
 SONGSTERR_UA = os.environ.get(
     "SONGSTERR_UA",
@@ -441,6 +449,87 @@ def _ensure_songsterr_tab(song_id: int, track_id: Optional[int] = None) -> dict:
 
 
 # ---------------------------------------------------------------------------
+# chords & lyrics (Songsterr ChordPro sheets)
+# ---------------------------------------------------------------------------
+
+
+def _cached_chords(song_id: int) -> Optional[dict]:
+    chords = TABS_DIR / f"c{song_id}.json"
+    if not chords.is_file():
+        return None
+    try:
+        return json.loads(chords.read_text())
+    except json.JSONDecodeError:
+        return None
+
+
+def _fetch_chords_meta(song_id: int) -> dict:
+    """Songsterr chords metadata -> {songId, title, artist, chordpro: <hash>, ...}."""
+    r = _songsterr_get(f"/api/chords/{song_id}")
+    if r.status_code == 404:
+        raise HTTPException(status_code=404, detail=f"no chords sheet for song {song_id}")
+    if r.status_code != 200:
+        raise _songsterr_err(r, f"chords for song {song_id}")
+    try:
+        meta = r.json()
+    except ValueError:
+        raise HTTPException(status_code=502, detail="Songsterr chords returned invalid JSON")
+    if not isinstance(meta, dict):
+        raise HTTPException(status_code=502, detail="Songsterr chords returned unexpected shape")
+    return meta
+
+
+def _fetch_chordpro_doc(song_id: int, rev_id: Any, chash: str) -> str:
+    """Fetch the ChordPro document from Songsterr's chordpro CDN hosts."""
+    path = f"{song_id}/{rev_id}/{chash}.chordpro"
+    last: Optional[requests.Response] = None
+    for url in (
+        f"{SONGSTERR_CHORDPRO_CDN}/{path}",
+        f"{SONGSTERR_BASE}/cdn/chordpro/{path}",
+    ):
+        r = _session.get(url, timeout=SONGSTERR_TIMEOUT, headers={"Accept": "text/plain"})
+        if r.status_code == 200 and r.text.strip():
+            return r.text
+        last = r
+    if last is None:
+        raise HTTPException(status_code=502, detail="Songsterr chordpro fetch failed")
+    raise _songsterr_err(last, f"chordpro document for song {song_id}")
+
+
+def _ensure_songsterr_chords(song_id: int) -> dict:
+    """Chords & lyrics for a Songsterr song, cached to data/tabs/c{song_id}.json.
+
+    Two upstream steps: /api/chords/{id} gives the song title/artist plus a
+    `chordpro` hash and `chordsRevisionId`; the actual ChordPro text (gzip,
+    text/plain) lives at {songId}/{chordsRevisionId}/{hash}.chordpro on the
+    chordpro hosts (www.songsterr.com/cdn/chordpro/ as origin fallback).
+    """
+    cached = _cached_chords(song_id)
+    if cached:
+        return cached
+    meta = _fetch_chords_meta(song_id)
+    chash = meta.get("chordpro")
+    rev_id = meta.get("chordsRevisionId")
+    if not chash or not rev_id:
+        raise HTTPException(status_code=404, detail=f"no chords sheet for song {song_id}")
+    text = _fetch_chordpro_doc(song_id, rev_id, str(chash))
+    out: dict[str, Any] = {
+        "songId": _first(meta, "songId", default=song_id),
+        "chordsRevisionId": rev_id,
+        "chordproHash": chash,
+        "title": meta.get("title") or "",
+        "artist": meta.get("artist") or "",
+        "chordpro": text,
+    }
+    dest = TABS_DIR / f"c{song_id}.json"
+    with _download_lock:
+        tmp = dest.with_suffix(".json.part")
+        tmp.write_text(json.dumps(out, ensure_ascii=False))
+        os.replace(tmp, dest)
+    return out
+
+
+# ---------------------------------------------------------------------------
 # state.json
 # ---------------------------------------------------------------------------
 
@@ -622,6 +711,11 @@ def songsterr_video_points(song_id: int, rev_id: int):
         return r.json()
     except ValueError:
         raise HTTPException(status_code=502, detail="Songsterr video-points returned invalid JSON")
+
+
+@app.get("/api/songsterr/chords/{song_id}")
+def songsterr_chords(song_id: int):
+    return _ensure_songsterr_chords(song_id)
 
 
 @app.post("/api/media/songsterr-tab/{song_id}")
