@@ -1,7 +1,7 @@
 // Play view: runs a setlist (or one song) as a practice ceremony:
 // tune-check → pause → count-in → synced playback, with loop, A/B loop, notes mode.
 import { API, store, toast, fmtTime, tuningName, sameTuning } from '../api.js';
-import { navigate } from '../app.js';
+import { navigate, openModal, closeModal } from '../app.js';
 import { AT } from '../tabs/alphatab.js';
 import { Metronome } from '../audio/metronome.js';
 import { Tuner } from '../audio/tuner.js';
@@ -49,6 +49,11 @@ export function renderPlayer(host, setlistId, opts = {}) {
             <span id="beat-dot" title="metronome beat" style="width:14px;height:14px;border-radius:50%;background:var(--bg3);border:1px solid var(--line);display:inline-block;transition:transform .05s, background .05s"></span>
             <span class="grow"></span>
             <button class="btn toggle-btn" id="tr-loop" title="loop this song (L)">🔁 Loop song</button>
+            <span id="tr-speed-box" title="practice tempo — slows the audio for practicing, pitch preserved" style="display:inline-flex;align-items:center;gap:2px">
+              <button class="btn small" id="tr-speed-down" title="slower">−</button>
+              <button class="btn" id="tr-speed" style="min-width:56px">100%</button>
+              <button class="btn small" id="tr-speed-up" title="faster">+</button>
+            </span>
             <button class="btn toggle-btn" id="tr-a" title="set loop start — press again to clear the loop">A</button>
             <button class="btn toggle-btn" id="tr-b" title="set loop end">B</button>
             <button class="btn" id="tr-offset-title" title="tab/audio sync offset — adjusts when the tab cursor runs ahead or behind the audio">sync <span id="tr-offset">0ms</span></button>
@@ -135,6 +140,21 @@ function wireTransport() {
   document.getElementById('tr-next').addEventListener('click', () => nextSong());
   document.getElementById('tr-stop').addEventListener('click', stopAll);
   document.getElementById('tr-loop').addEventListener('click', () => { S.loopSong = !S.loopSong; refreshToggles(); });
+  // tempo training: 50%..125%, pitch preserved — the alphaTab external-media
+  // handler follows audio.playbackRate automatically (ratechange listener)
+  const SPEEDS = [0.5, 0.6, 0.7, 0.8, 0.9, 0.95, 1, 1.1, 1.25];
+  S.speedIdx = SPEEDS.indexOf(1);
+  const setSpeed = (i) => {
+    S.speedIdx = Math.max(0, Math.min(SPEEDS.length - 1, i));
+    const v = SPEEDS[S.speedIdx];
+    if (S.audio) { try { S.audio.preservesPitch = true; S.audio.playbackRate = v; } catch {} }
+    document.getElementById('tr-speed').textContent = Math.round(v * 100) + '%';
+    document.getElementById('tr-speed').classList.toggle('active', v !== 1);
+  };
+  document.getElementById('tr-speed-down').addEventListener('click', () => setSpeed(S.speedIdx - 1));
+  document.getElementById('tr-speed-up').addEventListener('click', () => setSpeed(S.speedIdx + 1));
+  S._applySpeed = setSpeed;
+  setSpeed(S.speedIdx);
   document.getElementById('tr-a').addEventListener('click', () => {
     if (S.loopA != null) {           // A is a toggle: press again to clear the loop
       S.loopA = S.loopB = null;
@@ -208,6 +228,7 @@ function jumpToSong(i) {
 function startSong(idx) {
   const songs = queueSongs();
   if (!songs.length) return toast('No songs to play — add some in the Library', true);
+  if (idx === 0) { S._runLog = []; S._tuningChanges = 0; S._skipPending = false; S._reported = false; }
   S.songIdx = idx;
   S.curSong = songs[idx];
   showQueuedSong();
@@ -250,6 +271,7 @@ function ceremonyChrome() {
     c.classList.add('hidden');
     stopPlayback();
     S.phase = 'idle';
+    S._skipPending = true;
     nextSong();
   });
   c.appendChild(skip);
@@ -287,6 +309,7 @@ function nextSongInfo() {
 
 function showTuner(song, settings) {
   return new Promise(resolve => {
+    S._tuningChanges = (S._tuningChanges || 0) + 1;
     const c = document.getElementById('ceremony');
     const target = (song.tuning || []).slice(); // e.g. ["E2","A2","D3","G3","B3","E4"]
     c.innerHTML = `
@@ -336,7 +359,7 @@ function showCountIn(song, settings) {
     let cancelled = false;
     document.getElementById('ci-skip').addEventListener('click', () => { cancelled = true; try { m.stop(); } catch {} resolve(); });
     ceremonyChrome();
-    const m = new Metronome(bpm);
+    const m = new Metronome(bpm, { sound: settings.metronomeSound, volume: settings.metronomeVolume });
     const beats = bars * 4;
     let heard = 0;
     m.onTick((i, total) => {
@@ -364,6 +387,8 @@ async function beginPlayback(song, settings) {
   }
   ensureAudio(song);
   S.audio.src = API.mediaUrl(song.audioFile);
+  // re-apply the practice tempo for the new song
+  if (S._applySpeed && S.speedIdx != null) S._applySpeed(S.speedIdx);
   // practice stats (before the metadata await so failed loads still count)
   song.playCount = (song.playCount || 0) + 1;
   song.lastPracticedAt = Date.now();
@@ -389,7 +414,7 @@ async function beginPlayback(song, settings) {
   stopSongMetronome();
   if (settings.metronomeDuringSong) {
     const bpm = song.tempoBpm || S.atApi?.tempoBpm?.() || 120;
-    S.songMetronome = new Metronome(bpm);
+    S.songMetronome = new Metronome(bpm, { sound: settings.metronomeSound, volume: settings.metronomeVolume });
     S.songMetronome.onTick((i, total, down) => pulseBeat(down));
     S.songMetronome.start({ bars: 0, loop: true }).catch(() => {});
   }
@@ -574,16 +599,61 @@ function nextSong(fromEnded = false) {
   if (!songs.length) { stopAll(); return; }
   if (S.songIdx >= songs.length - 1) {
     const label = S.mode === 'setlist' ? 'Setlist finished 🎸' : 'End of queue 🎸';
+    // collect the last song's run entry (honoring a pending skip), then report
+    collectRunEntry(!!S._skipPending);
+    S._skipPending = false;
     if (S.mode === 'setlist') {
       const sl = store.setlist(S.setlistId);
       if (sl) { sl.runCount = (sl.runCount || 0) + 1; sl.lastRunAt = Date.now(); store.save(); }
+      showRunReport(sl);
+    } else {
+      toast(label);
     }
-    toast(label);
     stopAll();
     return;
   }
+  collectRunEntry(!!S._skipPending);
+  S._skipPending = false;
   S.songIdx += 1;
   startSong(S.songIdx);
+}
+
+/** push {title, seconds, skipped} for the just-played song into the run log */
+function collectRunEntry(skipped) {
+  if (!S._runLog) S._runLog = [];
+  const s = S.curSong;
+  if (!s) return;
+  S._runLog.push({
+    title: s.title,
+    seconds: Math.max(0, Math.round((s.secondsPracticed || 0) - (S.playedSecBase || 0))),
+    skipped,
+  });
+}
+
+/** end-of-setlist summary modal + practice log entry */
+function showRunReport(sl) {
+  if (S._reported) return;
+  S._reported = true;
+  const log = S._runLog || [];
+  const total = log.reduce((a, e) => a + e.seconds, 0);
+  const skipped = log.filter(e => e.skipped).length;
+  store.state.practiceLog = store.state.practiceLog || [];
+  store.state.practiceLog.push({ at: Date.now(), setlist: sl?.name || '?', seconds: total, songs: log.length, skipped });
+  if (store.state.practiceLog.length > 100) store.state.practiceLog = store.state.practiceLog.slice(-100);
+  store.save();
+  const rows = log.map(e => `<div style="display:flex;justify-content:space-between;gap:12px;padding:3px 0;border-bottom:1px solid var(--line)">
+      <span>${esc(e.title)}${e.skipped ? ' <span style="color:var(--dim)">(skipped)</span>' : ''}</span>
+      <span style="font-family:monospace">${e.skipped ? '—' : fmtTime(e.seconds)}</span>
+    </div>`).join('');
+  openModal(`
+    <h2 style="margin:0 0 4px">Practice report — ${esc(sl?.name || '')}</h2>
+    <div style="color:var(--dim);margin-bottom:12px">${log.length - skipped} of ${log.length} songs played ·
+      ${fmtTime(total)} on the instrument · ${S._tuningChanges || 0} tuning change${(S._tuningChanges || 0) === 1 ? '' : 's'} ·
+      saved to your practice log</div>
+    <div style="max-height:46vh;overflow:auto">${rows}</div>
+    <div style="margin-top:14px;text-align:right"><button class="btn primary" id="rr-close">Nice 🤘</button></div>
+  `);
+  document.getElementById('rr-close').addEventListener('click', closeModal);
 }
 
 function stopPlayback() {
